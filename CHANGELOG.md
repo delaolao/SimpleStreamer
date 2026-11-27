@@ -2,6 +2,11 @@
 
 ## 未发布 — 构建兼容性修复
 
+- **`--smoke` 失败时退出码假绿**：判定写成 `rc = (written > 0 || tags > 0) ? 0 : 1`，
+  而 `tags` 统计的是「已封装」的 tag——鉴权被拒时序列头 + metadata 照样产生 9 个 tag，
+  于是「推送 0 字节」被判成成功。现改为 RTMP 模式必须 `sentTags > 0 && sentBytes > 0`
+  才返回 0，否则返回 1 并记一条 ERROR。README 把退出码作为自动化判据，这个假绿会让
+  CI 和人工排障都失去意义。
 - **`build.ps1` 补 UTF-8 BOM**：脚本原本是无 BOM 的 UTF-8，中文注释在非 UTF-8 代码页
   （如 ACP=1252/936）的 Windows PowerShell 5.1 下被按 ANSI 解析，`build.bat` 直接语法报错、
   一行都编不了。`pack.ps1` / `verify-deps.ps1` 本来就有 BOM，属遗漏。

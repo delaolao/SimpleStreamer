@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -723,7 +723,16 @@ int RunSmoke(const SmokeOptions& opt) {
             meta.Write("\n", 1);
         }
 
-        rc = (written > 0 || tags > 0) ? 0 : 1;
+        // 退出码语义（§4.9 / README）：产物必须真的产出。
+        // 注意 tags 统计的是「已封装」，鉴权被拒时序列头 + metadata 照样有 9 个 tag，
+        // 只看 tags 会把「推送 0 字节」判成成功（假绿），所以 RTMP 模式必须看真实发出量。
+        const bool produced = (written > 0 || tags > 0);
+        const bool pushed = (sender.sentTags.load() > 0 && sender.sentBytes.load() > 0);
+        rc = (produced && (!wantRtmp || pushed)) ? 0 : 1;
+        if (wantRtmp && !pushed) {
+            SS_LOG_ERROR("smoke: RTMP 未真正推送任何数据（已封装 tag=%llu，已推送字节=%llu），判定失败",
+                         (unsigned long long)tags, (unsigned long long)sender.sentBytes.load());
+        }
     } while (false);
 
     if (audioRun) {
