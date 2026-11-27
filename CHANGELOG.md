@@ -1,5 +1,18 @@
 # 更新记录
 
+## 未发布 — 构建兼容性修复
+
+- **`build.ps1` 补 UTF-8 BOM**：脚本原本是无 BOM 的 UTF-8，中文注释在非 UTF-8 代码页
+  （如 ACP=1252/936）的 Windows PowerShell 5.1 下被按 ANSI 解析，`build.bat` 直接语法报错、
+  一行都编不了。`pack.ps1` / `verify-deps.ps1` 本来就有 BOM，属遗漏。
+- **`MinUpdateInterval` 改为编译期能力探测**：该成员属于 `IGraphicsCaptureSession3`，
+  只有 SDK 10.0.26100+ 才投影出来；在 SDK 10.0.22621 上编译直接 `C2039`。
+  改为 `HasMinUpdateInterval` + 模板内 `if constexpr` 探测（非模板上下文的 `if constexpr`
+  仍会做语义检查，所以调用必须落在模板函数里）。老 SDK 上自动跳过，帧率下限由 CFR 整形器保证。
+- **README 修正**：SDK 要求由「必须 26100+」改为「22621+ 可构建，26100+ 推荐」，
+  并补上 `verify-deps.ps1` 遗漏的必填参数 `-Exe`。
+
+
 ## v0.5.1 — 图标与项目链接（2026-11-27）
 
 - **应用图标**：采用项目自有「播放按钮」标识，生成 9 档多尺寸 ICO 内嵌进 exe。

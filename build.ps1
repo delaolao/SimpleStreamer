@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
     一键 Release 构建（MSVC + CMake + Ninja）
     不 pin 工具集版本：v143 / 14.5x 均可（方案 §3.1 已修订）。

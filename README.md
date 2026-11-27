@@ -1,4 +1,4 @@
-﻿# SimpleStreamer
+# SimpleStreamer
 
 一个**极简的 Windows 推流客户端**：绿色免安装，双击打开，选好画面和声音，填上地址和密钥，点「开始推流」就完事。
 
@@ -156,14 +156,19 @@ exe 内嵌了图标与版本信息，资源管理器与任务管理器都能正�
 build.bat
 ```
 
-需要 Visual Studio 2022/2026 Build Tools（MSVC）、Windows SDK 10.0.26100+、CMake 3.25+。
+需要 Visual Studio 2022/2026 Build Tools（MSVC）、Windows SDK 10.0.22621 及以上、CMake 3.25+。
 产物在 `build\release\SimpleStreamer.exe`；打包绿色版用 `tools\pack.ps1`。
+
+> **SDK 版本影响**：`MinUpdateInterval`（WGC 帧率上限）属于 `IGraphicsCaptureSession3`，
+> 需 SDK 10.0.26100+ 才能在编译期可见。用更老的 SDK（如 22621）也能正常构建和运行，
+> 该能力会由编译期探测自动跳过，帧率下限仍由 CFR 整形器保证——代价是桌面采集按显示器
+> 刷新率（而非目标帧率）回调，合成路径的 GPU/CPU 开销略高。
 
 自检与依赖检查：
 
 ```bat
 build\release\SimpleStreamer.exe --selftest
-powershell -File tools\verify-deps.ps1
+powershell -File tools\verify-deps.ps1 -Exe build\release\SimpleStreamer.exe
 ```
 
 ## 文档

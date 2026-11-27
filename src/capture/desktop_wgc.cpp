@@ -11,7 +11,9 @@
 #include <windows.graphics.directx.direct3d11.interop.h>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
+#include <type_traits>
 
 namespace ss {
 
@@ -21,6 +23,32 @@ namespace wgc = winrt::Windows::Graphics::Capture;
 namespace wgd = winrt::Windows::Graphics::DirectX;
 namespace wgdd = winrt::Windows::Graphics::DirectX::Direct3D11;
 using DxgiAccess = ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
+
+// MinUpdateInterval 属于 IGraphicsCaptureSession3（Win11 23H2+ / SDK 10.0.26100+）。
+// 用编译期能力探测兼容更老的 SDK（如 22621）：没有该成员就跳过帧率上限，
+// 输出帧率下限由下游 CFR 整形器保证，不影响正确性（方案 §3.8 分级降级）。
+template <typename T, typename = void>
+struct HasMinUpdateInterval : std::false_type {};
+
+template <typename T>
+struct HasMinUpdateInterval<
+    T, std::void_t<decltype(std::declval<T&>().MinUpdateInterval(
+           std::declval<winrt::Windows::Foundation::TimeSpan>()))>> : std::true_type {};
+
+// 必须在模板上下文里 if constexpr，否则被丢弃分支仍会做语义检查而报 C2039
+template <typename Session>
+void TrySetMinUpdateInterval(Session const& session, int fpsCap) {
+    if constexpr (HasMinUpdateInterval<Session>::value) {
+        try {
+            const int cap = (fpsCap > 0) ? fpsCap : 30;
+            session.MinUpdateInterval(std::chrono::milliseconds(1000 / cap));
+        } catch (winrt::hresult_error const&) {
+        }
+        SS_LOG_INFO("wgc: MinUpdateInterval=%d ms", 1000 / ((fpsCap > 0) ? fpsCap : 30));
+    } else {
+        SS_LOG_INFO("wgc: 当前 SDK/系统不支持 MinUpdateInterval，帧率由 CFR 整形器控制");
+    }
+}
 
 // 持有 WGC 帧：管线用完纹理后由析构函数 Close，避免帧池缓冲被永久占用
 struct WgcFrameOwner final : IFrameOwner {
@@ -133,11 +161,7 @@ public:
         } catch (winrt::hresult_error const&) {
             SS_LOG_INFO("wgc: 本系统不支持关闭捕获边框（Win10 常态）");
         }
-        try {
-            const int cap = (fpsCap > 0) ? fpsCap : 30;
-            m_session.MinUpdateInterval(std::chrono::milliseconds(1000 / cap));
-        } catch (winrt::hresult_error const&) {
-        }
+        TrySetMinUpdateInterval(m_session, fpsCap);
 
         m_token = m_pool.FrameArrived(
             [this](wgc::Direct3D11CaptureFramePool const&, winrt::Windows::Foundation::IInspectable const&) {
