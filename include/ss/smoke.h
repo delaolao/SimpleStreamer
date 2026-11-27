@@ -1,0 +1,57 @@
+﻿#pragma once
+// 采集→合成→编码→输出的运行器。
+// CLI（--smoke）与 GUI 共用同一条管线：GUI 传 cancel 指针与状态回调即可。
+#include "ss/common.h"
+#include "ss/error.h"
+
+#include <atomic>
+#include <functional>
+#include <string>
+
+namespace ss {
+
+enum class RunState { Idle = 0, Connecting = 1, Streaming = 2, Stopping = 3, Error = 4 };
+
+// 每秒回调一次的运行指标（GUI 状态栏用）
+struct RunStats {
+    double fps = 0;        // 实际编码帧率
+    u32 kbps = 0;          // 实际发送码率
+    u64 droppedTags = 0;   // 拥塞丢弃的 tag 数
+    u64 frames = 0;        // 累计编码帧数
+};
+
+const wchar_t* RunStateText(RunState s);
+
+// 音频源的特殊设备 ID：采集系统正在播放的声音
+inline constexpr const wchar_t* kLoopbackDeviceId = L"__loopback__";
+
+struct SmokeOptions {
+    std::wstring outFile;      // 裸 NV12（空 = 不落）
+    std::wstring flvFile;      // FLV（空 = 不落盘）
+    std::string  rtmpUrl;      // 推流地址（空 = 不推流）
+    std::string  rtmpKey;
+    int seconds = 10;          // 0 = 一直跑到 cancel
+    int fps = 30;
+    int width = 1280;
+    int height = 720;
+    bool pip = true;
+    int monitorIndex = -1;     // -1 = 主显示器
+    bool useCamera = true;     // false = 纯桌面
+    std::wstring cameraId;     // 空 = 第一个摄像头
+    bool useMic = true;        // 麦克风开关
+    bool useSystemAudio = false;  // 系统声音（回环）开关，可与麦克风同时开启
+    std::wstring micId;        // 空 = 默认麦克风
+    int videoKbps = 1200;
+    int audioKbps = 128;
+
+    // ---- GUI 用 ----
+    std::atomic<bool>* cancel = nullptr;
+    std::function<void(RunState)> onState;
+    std::function<void(ErrCode, const std::wstring&)> onError;
+    std::function<void(const RunStats&)> onStats;
+};
+
+// 返回进程退出码：0 = 成功
+int RunSmoke(const SmokeOptions& opt);
+
+}  // namespace ss

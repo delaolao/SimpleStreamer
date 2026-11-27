@@ -1,0 +1,29 @@
+SimpleStreamer 第三方组件声明
+==============================
+
+本软件不包含任何第三方源代码或第三方二进制库。
+
+所有功能均由自研代码 + Windows 操作系统自带组件实现：
+
+  组件            来源                     用途
+  --------------- ------------------------ -----------------------------------
+  Windows.Graphics.Capture   Windows 系统   桌面画面采集
+  Media Foundation           Windows 系统   摄像头采集、H.264 编码、AAC 编码
+  WASAPI                     Windows 系统   麦克风采集
+  Direct3D 11                Windows 系统   缩放、画中画合成、色彩空间转换
+  SChannel                   Windows 系统   rtmps 的 TLS 传输
+  Win32 / 通用控件           Windows 系统   图形界面
+
+自研代码以 MIT 许可证发布，见 LICENSE。
+
+本软件分发的 exe 运行时依赖（全部为系统 DLL）：
+  kernel32.dll user32.dll gdi32.dll advapi32.dll shell32.dll comctl32.dll
+  ole32.dll oleaut32.dll shlwapi.dll version.dll
+  d3d11.dll dxgi.dll dcomp.dll
+  mfplat.dll mfreadwrite.dll mf.dll mfuuid.dll
+  ksuser.dll winmm.dll secur32.dll crypt32.dll
+
+不包含 VC 运行库（vcruntime140 / msvcp140 / ucrtbase），CRT 已静态链接。
+
+关于 H.264 专利：编码实现由 Windows 提供，本软件不包含编解码器代码。
+若进行商业分发，请自行评估 H.264 专利池（如 Via LA / MPEG LA）的许可义务。

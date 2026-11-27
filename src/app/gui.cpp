@@ -1,0 +1,511 @@
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#include "ss/gui.h"
+
+#include "ss/config.h"
+#include "ss/error.h"
+#include "ss/isource.h"
+#include "ss/log.h"
+#include "ss/smoke.h"
+#include "ss/url.h"
+
+#include <commctrl.h>
+#include <mfapi.h>
+#include <windows.h>
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#pragma comment(lib, "comctl32.lib")
+
+namespace ss {
+
+namespace {
+
+constexpr int IDC_MONITOR = 1001;
+constexpr int IDC_CAMERA = 1002;
+constexpr int IDC_PIP = 1003;
+constexpr int IDC_MIC = 1004;
+constexpr int IDC_MIC_ENABLE = 1010;
+constexpr int IDC_SYS_ENABLE = 1011;
+constexpr int IDC_QUALITY = 1012;
+constexpr int IDC_URL = 1005;
+constexpr int IDC_KEY = 1006;
+constexpr int IDC_START = 1007;
+constexpr int IDC_STOP = 1008;
+constexpr int IDC_STATUS = 1009;
+
+constexpr UINT WM_APP_DEVICES = WM_APP + 1;   // LPARAM = Devices*
+constexpr UINT WM_APP_STATE = WM_APP + 2;     // WPARAM = RunState
+constexpr UINT WM_APP_ERROR = WM_APP + 3;     // LPARAM = std::wstring*
+constexpr UINT WM_APP_DONE = WM_APP + 4;      // WPARAM = exit code
+constexpr UINT WM_APP_STATS = WM_APP + 5;     // LPARAM = RunStats*
+
+struct Devices {
+    std::vector<MonitorInfo> monitors;
+    std::vector<CameraInfo> cameras;
+    std::vector<AudioDevice> mics;
+    std::wstring error;
+};
+
+Devices g_devices;
+AppConfig g_cfg;
+HWND g_hwnd = nullptr;
+std::atomic<bool> g_cancel{false};
+std::thread g_worker;
+bool g_running = false;
+RunStats g_lastStats;
+RunState g_state = RunState::Idle;
+bool g_errorShown = false;
+std::wstring g_errorStatus;
+
+void SetStatus(const std::wstring& text) {
+    if (g_hwnd) SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), text.c_str());
+}
+
+void RefreshStatus() {
+    if (!g_hwnd) return;
+    std::wstring text = RunStateText(g_state);
+    if (g_state == RunState::Error && !g_errorStatus.empty()) text = g_errorStatus;
+    if (g_state == RunState::Streaming) {
+        wchar_t buf[160];
+        std::swprintf(buf, 160, L"%s · %.1f fps · %u kbps · 丢弃 %llu", text.c_str(),
+                      g_lastStats.fps, g_lastStats.kbps, (unsigned long long)g_lastStats.droppedTags);
+        text = buf;
+    }
+    SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), text.c_str());
+}
+
+void EnableInputs(bool on) {
+    for (int id : {IDC_MONITOR, IDC_CAMERA, IDC_PIP, IDC_MIC, IDC_MIC_ENABLE, IDC_SYS_ENABLE,
+                   IDC_URL, IDC_KEY, IDC_QUALITY, IDC_START}) {
+        EnableWindow(GetDlgItem(g_hwnd, id), on);
+    }
+    EnableWindow(GetDlgItem(g_hwnd, IDC_STOP), !on);
+}
+
+// 画质档位：码率 × 常用上行带宽
+struct QualityPreset {
+    const wchar_t* label;
+    int kbps;
+};
+const QualityPreset kQuality[] = {
+    {L"流畅（800 kbps，上行 1 Mbps 以下）", 800},
+    {L"标准（1200 kbps，推荐）", 1200},
+    {L"高清（1500 kbps，上行 2 Mbps 以上）", 1500},
+};
+constexpr int kQualityCount = (int)(sizeof(kQuality) / sizeof(kQuality[0]));
+
+int QualityIndexFor(int kbps) {
+    int best = 1;
+    int bestDiff = 1 << 30;
+    for (int i = 0; i < kQualityCount; ++i) {
+        const int d = kQuality[i].kbps > kbps ? kQuality[i].kbps - kbps : kbps - kQuality[i].kbps;
+        if (d < bestDiff) {
+            bestDiff = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+void FillQuality() {
+    HWND q = GetDlgItem(g_hwnd, IDC_QUALITY);
+    SendMessageW(q, CB_RESETCONTENT, 0, 0);
+    for (int i = 0; i < kQualityCount; ++i) {
+        const int idx = (int)SendMessageW(q, CB_ADDSTRING, 0, (LPARAM)kQuality[i].label);
+        SendMessageW(q, CB_SETITEMDATA, idx, (LPARAM)i);
+    }
+    SendMessageW(q, CB_SETCURSEL, QualityIndexFor(g_cfg.video.bitrateKbps), 0);
+}
+
+int SelectedKbps() {
+    HWND q = GetDlgItem(g_hwnd, IDC_QUALITY);
+    if (!q) return 1200;
+    const int sel = (int)SendMessageW(q, CB_GETCURSEL, 0, 0);
+    if (sel < 0) return 1200;
+    const int idx = (int)SendMessageW(q, CB_GETITEMDATA, sel, 0);
+    if (idx < 0 || idx >= kQualityCount) return 1200;
+    return kQuality[idx].kbps;
+}
+
+void FillCombos() {
+    HWND mon = GetDlgItem(g_hwnd, IDC_MONITOR);
+    SendMessageW(mon, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g_devices.monitors.size(); ++i) {
+        const auto& m = g_devices.monitors[i];
+        wchar_t buf[160];
+        std::swprintf(buf, 160, L"显示器 %d（%d×%d）%s", (int)i + 1, m.Width(), m.Height(),
+                      m.isPrimary ? L" 主屏" : L"");
+        int idx = (int)SendMessageW(mon, CB_ADDSTRING, 0, (LPARAM)buf);
+        SendMessageW(mon, CB_SETITEMDATA, idx, (LPARAM)i);
+    }
+    if (g_devices.monitors.empty()) SendMessageW(mon, CB_ADDSTRING, 0, (LPARAM)L"（未找到显示器）");
+    SendMessageW(mon, CB_SETCURSEL, 0, 0);
+
+    HWND cam = GetDlgItem(g_hwnd, IDC_CAMERA);
+    SendMessageW(cam, CB_RESETCONTENT, 0, 0);
+    int none = (int)SendMessageW(cam, CB_ADDSTRING, 0, (LPARAM)L"不使用摄像头");
+    SendMessageW(cam, CB_SETITEMDATA, none, (LPARAM)-1);
+    for (size_t i = 0; i < g_devices.cameras.size(); ++i) {
+        int idx = (int)SendMessageW(cam, CB_ADDSTRING, 0, (LPARAM)g_devices.cameras[i].name.c_str());
+        SendMessageW(cam, CB_SETITEMDATA, idx, (LPARAM)i);
+    }
+    SendMessageW(cam, CB_SETCURSEL, g_devices.cameras.empty() ? 0 : 1, 0);
+
+    HWND mic = GetDlgItem(g_hwnd, IDC_MIC);
+    SendMessageW(mic, CB_RESETCONTENT, 0, 0);
+    for (size_t i = 0; i < g_devices.mics.size(); ++i) {
+        std::wstring label = g_devices.mics[i].name;
+        if (g_devices.mics[i].isDefault) label += L"（默认）";
+        int idx = (int)SendMessageW(mic, CB_ADDSTRING, 0, (LPARAM)label.c_str());
+        SendMessageW(mic, CB_SETITEMDATA, idx, (LPARAM)i);
+    }
+    if (g_devices.mics.empty()) SendMessageW(mic, CB_ADDSTRING, 0, (LPARAM)L"（未找到麦克风）");
+    SendMessageW(mic, CB_SETCURSEL, 0, 0);
+    // 默认只开"系统声音"：本项目主场景是桌面播放内容；麦克风可随时勾上，两路会混音
+    CheckDlgButton(g_hwnd, IDC_SYS_ENABLE, BST_CHECKED);
+    CheckDlgButton(g_hwnd, IDC_MIC_ENABLE,
+                   g_devices.mics.empty() ? BST_UNCHECKED : BST_UNCHECKED);
+    EnableWindow(mic, FALSE);
+}
+
+void EnumerateAsync(HWND hwnd) {
+    std::thread([hwnd] {
+        auto* d = new Devices();
+        HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool comInit = SUCCEEDED(hr);
+        ::MFStartup(MF_VERSION, MFSTARTUP_FULL);
+
+        if (auto src = CreateWgcDesktopSource()) src->EnumerateMonitors(d->monitors);
+        if (auto cam = CreateMfCameraSource()) cam->Enumerate(d->cameras);
+        if (auto aud = CreateWasapiAudioSource()) aud->Enumerate(d->mics);
+
+        ::MFShutdown();
+        if (comInit) ::CoUninitialize();
+        ::PostMessageW(hwnd, WM_APP_DEVICES, 0, (LPARAM)d);
+    }).detach();
+}
+
+std::wstring GetComboText(int id) {
+    HWND h = GetDlgItem(g_hwnd, id);
+    int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+    if (sel < 0) return L"";
+    wchar_t buf[512] = {};
+    SendMessageW(h, CB_GETLBTEXT, sel, (LPARAM)buf);
+    return buf;
+}
+
+int GetComboData(int id) {
+    HWND h = GetDlgItem(g_hwnd, id);
+    int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+    if (sel < 0) return -1;
+    return (int)SendMessageW(h, CB_GETITEMDATA, sel, 0);
+}
+
+// 注意：这里用 WM_GETTEXT 直接读，而不是 GetWindowTextLengthW + GetWindowTextW。
+// 后者在本项目的实测中出现过"同一控件同一线程返回长度 0"的怪现象，WM_GETTEXT 稳定。
+std::wstring GetText(int id) {
+    HWND h = GetDlgItem(g_hwnd, id);
+    if (!h) return L"";
+    wchar_t buf[2048] = {};
+    const LRESULT n = SendMessageW(h, WM_GETTEXT, (WPARAM)(sizeof(buf) / sizeof(buf[0]) - 1),
+                                   (LPARAM)buf);
+    if (n <= 0) return L"";
+    return std::wstring(buf, (size_t)n);
+}
+void StartStream(HWND hwnd) {
+    SS_LOG_INFO("gui: 点击开始推流");
+    if (g_running) return;
+
+    HWND hUrl = GetDlgItem(hwnd, IDC_URL);
+    const std::wstring url = Trim(GetText(IDC_URL));
+    const std::wstring key = GetText(IDC_KEY);
+    SS_LOG_INFO("gui: hwnd=%p g_hwnd=%p hUrl=%p 长度=%zu", (void*)hwnd, (void*)g_hwnd,
+                (void*)hUrl, url.size());
+    if (url.empty()) {
+        MessageBoxW(hwnd, L"请填写推流地址，例如 rtmp://host:1935/live", L"缺少地址",
+                    MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    RtmpTarget t = ParseRtmpTarget(W2U(url), W2U(key));
+    SS_LOG_INFO("gui: url=%s 解析 ok=%d", W2U(url).c_str(), t.ok ? 1 : 0);
+    if (!t.ok) {
+        MessageBoxW(hwnd, (L"推流地址无效：" + U2W(t.error)).c_str(), L"地址错误",
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    SmokeOptions opt;
+    opt.seconds = 0;   // 一直推到停止
+    opt.cancel = &g_cancel;
+    opt.rtmpUrl = t.target;   // 已拼好的完整地址
+    opt.rtmpKey.clear();      // 目标已含密钥时不再拼
+    // ParseRtmpTarget 已解析出 app/stream，这里直接用完整 target 作为 url、空 key
+    opt.monitorIndex = GetComboData(IDC_MONITOR);
+    opt.pip = IsDlgButtonChecked(hwnd, IDC_PIP) == BST_CHECKED;
+
+    const int camSel = GetComboData(IDC_CAMERA);
+    if (camSel < 0 || camSel >= (int)g_devices.cameras.size()) {
+        opt.useCamera = false;
+    } else {
+        opt.useCamera = true;
+        opt.cameraId = g_devices.cameras[(size_t)camSel].id;
+    }
+
+    opt.useSystemAudio = IsDlgButtonChecked(hwnd, IDC_SYS_ENABLE) == BST_CHECKED;
+    opt.useMic = IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED;
+    const int micSel = GetComboData(IDC_MIC);
+    if (opt.useMic && micSel >= 0 && micSel < (int)g_devices.mics.size()) {
+        opt.micId = g_devices.mics[(size_t)micSel].id;
+    } else if (opt.useMic && g_devices.mics.empty()) {
+        opt.useMic = false;
+    }
+
+    opt.videoKbps = SelectedKbps();
+    opt.audioKbps = g_cfg.audio.bitrateKbps;
+    opt.width = g_cfg.video.width;
+    opt.height = g_cfg.video.height;
+    opt.fps = g_cfg.video.fps;
+
+    opt.onState = [hwnd](RunState s) { ::PostMessageW(hwnd, WM_APP_STATE, (WPARAM)s, 0); };
+    opt.onStats = [hwnd](const RunStats& st) {
+        auto* copy = new RunStats(st);
+        ::PostMessageW(hwnd, WM_APP_STATS, 0, (LPARAM)copy);
+    };
+    opt.onError = [hwnd](ErrCode c, const std::wstring& d) {
+        auto* msg = new std::wstring(d);
+        ::PostMessageW(hwnd, WM_APP_ERROR, (WPARAM)c, (LPARAM)msg);
+    };
+
+    g_cancel = false;
+    g_running = true;
+    EnableInputs(false);
+    SetStatus(L"连接中…");
+
+    SS_LOG_INFO("gui: 启动管线线程");
+    g_worker = std::thread([hwnd, opt] {
+        int rc = RunSmoke(opt);
+        ::PostMessageW(hwnd, WM_APP_DONE, (WPARAM)rc, 0);
+    });
+}
+
+void StopStream(bool wait) {
+    if (!g_running) return;
+    g_cancel = true;
+    SetStatus(L"正在停止…");
+    if (g_worker.joinable()) {
+        if (wait)
+            g_worker.join();
+        else
+            g_worker.detach();
+    }
+    g_running = false;
+}
+
+void SaveCfgNow() {
+    std::wstring err;
+    g_cfg.stream.url = W2U(Trim(GetText(IDC_URL)));
+    g_cfg.stream.key = W2U(Trim(GetText(IDC_KEY)));
+    g_cfg.video.pipEnabled = IsDlgButtonChecked(g_hwnd, IDC_PIP) == BST_CHECKED;
+    g_cfg.video.bitrateKbps = SelectedKbps();
+    SaveConfig(JoinPath(ExeDir(), L"config.ini"), g_cfg, err);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_CREATE: {
+            g_hwnd = hwnd;
+            HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+
+            auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y,
+                          int w, int h, int id) {
+                HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
+                                         hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+                return c;
+            };
+
+            mk(L"BUTTON", L"画面", BS_GROUPBOX, 12, 8, 536, 128, 0);
+            mk(L"STATIC", L"显示器", SS_LEFT, 28, 34, 64, 20, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 30, 430, 220, IDC_MONITOR);
+            mk(L"STATIC", L"摄像头", SS_LEFT, 28, 64, 64, 20, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 60, 430, 220, IDC_CAMERA);
+            mk(L"BUTTON", L"画中画（右下角）", BS_AUTOCHECKBOX, 96, 92, 200, 22, IDC_PIP);
+            CheckDlgButton(hwnd, IDC_PIP, g_cfg.video.pipEnabled ? BST_CHECKED : BST_UNCHECKED);
+
+            mk(L"BUTTON", L"声音（可同时勾选，两路会混音）", BS_GROUPBOX, 12, 140, 536, 96, 0);
+            mk(L"BUTTON", L"麦克风", BS_AUTOCHECKBOX, 28, 164, 70, 22, IDC_MIC_ENABLE);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 104, 160, 422, 220, IDC_MIC);
+            mk(L"BUTTON", L"系统声音（电脑正在播放的音频）", BS_AUTOCHECKBOX, 28, 196, 460, 22,
+               IDC_SYS_ENABLE);
+
+            mk(L"BUTTON", L"推流", BS_GROUPBOX, 12, 240, 536, 150, 0);
+            mk(L"STATIC", L"地址", SS_LEFT, 28, 266, 64, 20, 0);
+            mk(L"EDIT", U2W(g_cfg.stream.url).c_str(), ES_AUTOHSCROLL, 96, 262, 430, 22, IDC_URL);
+            mk(L"STATIC", L"密钥", SS_LEFT, 28, 296, 64, 20, 0);
+            mk(L"EDIT", U2W(g_cfg.stream.key).c_str(), ES_AUTOHSCROLL | ES_PASSWORD, 96, 292, 430,
+               22, IDC_KEY);
+            mk(L"STATIC", L"画质", SS_LEFT, 28, 326, 64, 20, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 322, 430, 220, IDC_QUALITY);
+            mk(L"BUTTON", L"开始推流", BS_PUSHBUTTON, 96, 354, 110, 26, IDC_START);
+            mk(L"BUTTON", L"停止", BS_PUSHBUTTON, 216, 354, 80, 26, IDC_STOP);
+            EnableWindow(GetDlgItem(hwnd, IDC_STOP), FALSE);
+
+            mk(L"STATIC", L"正在枚举设备…", SS_LEFT | SS_SUNKEN, 12, 396, 536, 24, IDC_STATUS);
+            FillQuality();
+            EnumerateAsync(hwnd);
+            return 0;
+        }
+        case WM_APP_DEVICES: {
+            auto* d = (Devices*)lp;
+            if (d) {
+                g_devices = std::move(*d);
+                delete d;
+                FillCombos();
+                FillQuality();
+                SetStatus(L"未推流");
+            }
+            return 0;
+        }
+        case WM_APP_STATE: {
+            g_state = (RunState)wp;
+            RefreshStatus();
+            if (g_state == RunState::Error) EnableInputs(true);
+            return 0;
+        }
+        case WM_APP_STATS: {
+            auto* st = (RunStats*)lp;
+            if (st) {
+                g_lastStats = *st;
+                delete st;
+                if (g_state == RunState::Streaming) RefreshStatus();
+            }
+            return 0;
+        }
+        case WM_APP_ERROR: {
+            auto* tech = (std::wstring*)lp;
+            const ErrCode code = (ErrCode)wp;
+            const ErrMessage m = ErrMessageOf(code);
+            g_state = RunState::Error;
+            g_errorStatus = std::wstring(m.title) + L"（" + ErrName(code) + L"）";
+            SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), g_errorStatus.c_str());
+
+            // 同一次推流只弹一次窗，避免错误刷屏把界面卡住
+            if (!g_errorShown) {
+                g_errorShown = true;
+                std::wstring body = m.detail;
+                if (tech && !tech->empty()) {
+                    body += L"\n\n";
+                    body += m.advice;
+                    body += L"\n\n（技术信息：" + *tech + L"）";
+                } else {
+                    body += L"\n\n";
+                    body += m.advice;
+                }
+                std::wstring caption = std::wstring(m.title) + L" — " + ErrName(code);
+                MessageBoxW(g_hwnd, body.c_str(), caption.c_str(), MB_OK | MB_ICONWARNING);
+            }
+            delete tech;
+            EnableInputs(true);
+            return 0;
+        }
+        case WM_APP_DONE: {
+            if (g_worker.joinable()) g_worker.join();
+            g_running = false;
+            g_state = (wp == 0) ? RunState::Idle : RunState::Error;
+            EnableInputs(true);
+            RefreshStatus();
+            return 0;
+        }
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (id == IDC_MIC_ENABLE && HIWORD(wp) == BN_CLICKED) {
+                EnableWindow(GetDlgItem(hwnd, IDC_MIC),
+                             IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED);
+            } else if (id == IDC_START && HIWORD(wp) == BN_CLICKED) StartStream(hwnd);
+            else if (id == IDC_STOP && HIWORD(wp) == BN_CLICKED) {
+                EnableWindow(GetDlgItem(hwnd, IDC_STOP), FALSE);
+                StopStream(false);
+                // 由 WM_APP_DONE 收尾
+            }
+            return 0;
+        }
+        case WM_CLOSE: {
+            if (g_running) {
+                const int r = MessageBoxW(hwnd, L"正在推流，关闭窗口会停止推流并退出。继续吗？",
+                                          L"确认关闭", MB_YESNO | MB_ICONQUESTION);
+                if (r != IDYES) return 0;
+                g_cancel = true;
+                if (g_worker.joinable()) g_worker.join();
+                g_running = false;
+            }
+            SaveCfgNow();
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case WM_DESTROY:
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+}  // namespace
+
+int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& autoKey) {
+    ::OleInitialize(nullptr);
+    Logger::Get().Init(ExeDir(), LogLevel::Info);
+    SS_LOG_INFO("gui: 启动 " SS_VERSION_STRING);
+    ConfigLoadResult loaded = LoadConfig(JoinPath(ExeDir(), L"config.ini"));
+    g_cfg = loaded.cfg;
+
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"SimpleStreamerWnd";
+    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    if (!RegisterClassExW(&wc)) return 1;
+
+    RECT rc{0, 0, 560, 432};
+    AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"SimpleStreamer  " SS_VERSION_STRING,
+                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                                rc.bottom - rc.top, nullptr, nullptr, hInst, nullptr);
+    if (!hwnd) return 1;
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+
+    // 测试钩子：进程内填好地址与密钥并自动开始（避免跨进程 SetWindowText 的干扰）
+    if (!autoUrl.empty()) {
+        SetWindowTextW(GetDlgItem(hwnd, IDC_URL), autoUrl.c_str());
+        SetWindowTextW(GetDlgItem(hwnd, IDC_KEY), autoKey.c_str());
+        PostMessageW(hwnd, WM_COMMAND, (WPARAM)IDC_START, 0);
+    }
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(hwnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (g_worker.joinable()) {
+        g_cancel = true;
+        g_worker.join();
+    }
+    OleUninitialize();
+    return 0;
+}
+
+}  // namespace ss

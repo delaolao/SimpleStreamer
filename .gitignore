@@ -1,0 +1,18 @@
+﻿# 构建产物
+build/
+dist/
+out/
+.probe/
+.vs/
+
+# 运行期文件（含推流密钥，绝不入库）
+config.ini
+*.log
+*.flv
+*.nv12
+*.ts
+
+# 编辑器
+*.user
+*.suo
+.vscode/

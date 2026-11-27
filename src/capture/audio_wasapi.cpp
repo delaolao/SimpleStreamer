@@ -1,0 +1,294 @@
+﻿#include "ss/isource.h"
+#include "ss/log.h"
+
+#include <mmdeviceapi.h>
+#include <propsys.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <audioclient.h>
+#include <avrt.h>
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+#pragma comment(lib, "avrt.lib")
+
+namespace ss {
+
+namespace {
+
+constexpr u32 kBufferMs = 200;
+
+bool IsFloatFormat(const WAVEFORMATEX* wf) {
+    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
+        const auto* ex = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(wf);
+        return ex->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    }
+    return false;
+}
+
+int16_t ToS16(float v) {
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    return (int16_t)(v * 32767.0f);
+}
+
+class WasapiAudioSource final : public IAudioSource {
+public:
+    ~WasapiAudioSource() override { Stop(); }
+
+    void SetErrorSink(ErrorSink s) override { m_sink = std::move(s); }
+
+    void GetStats(std::wstring& formatDesc, u64& dropped) override {
+        formatDesc = m_formatDesc;
+        dropped = m_dropped.load();
+    }
+
+    HRESULT Enumerate(std::vector<AudioDevice>& out) override {
+        out.clear();
+        if (!m_enum) {
+            HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                          IID_PPV_ARGS(m_enum.GetAddressOf()));
+            if (FAILED(hr)) return hr;
+        }
+        ComPtr<IMMDevice> def;
+        std::wstring defId;
+        if (SUCCEEDED(m_enum->GetDefaultAudioEndpoint(eCapture, eConsole, def.GetAddressOf()))) {
+            LPWSTR id = nullptr;
+            if (SUCCEEDED(def->GetId(&id)) && id) {
+                defId = id;
+                CoTaskMemFree(id);
+            }
+        }
+
+        ComPtr<IMMDeviceCollection> coll;
+        HRESULT hr = m_enum->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE,
+                                                coll.GetAddressOf());
+        if (FAILED(hr)) return hr;
+        UINT n = 0;
+        coll->GetCount(&n);
+        for (UINT i = 0; i < n; ++i) {
+            ComPtr<IMMDevice> d;
+            if (FAILED(coll->Item(i, d.GetAddressOf()))) continue;
+            LPWSTR id = nullptr;
+            d->GetId(&id);
+            AudioDevice ad;
+            if (id) {
+                ad.id = id;
+                CoTaskMemFree(id);
+            }
+            ComPtr<IPropertyStore> ps;
+            if (SUCCEEDED(d->OpenPropertyStore(STGM_READ, ps.GetAddressOf()))) {
+                PROPVARIANT v;
+                PropVariantInit(&v);
+                if (SUCCEEDED(ps->GetValue(PKEY_Device_FriendlyName, &v)) && v.vt == VT_LPWSTR)
+                    ad.name = v.pwszVal;
+                PropVariantClear(&v);
+            }
+            ad.isDefault = (!ad.id.empty() && ad.id == defId);
+            if (!ad.name.empty()) out.push_back(std::move(ad));
+        }
+        return out.empty() ? E_FAIL : S_OK;
+    }
+
+    HRESULT Start(const std::wstring& deviceId) override {
+        Stop();
+        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                      IID_PPV_ARGS(m_enum.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+
+        // "__loopback__" = 采集系统正在播放的声音（桌面放视频/音乐的典型场景）
+        m_loopback = (deviceId == L"__loopback__");
+        ComPtr<IMMDevice> dev;
+        if (m_loopback) {
+            hr = m_enum->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf());
+            SS_LOG_INFO("audio: 使用系统声音回环（默认播放设备）");
+        } else if (deviceId.empty()) {
+            hr = m_enum->GetDefaultAudioEndpoint(eCapture, eConsole, dev.GetAddressOf());
+        } else {
+            hr = m_enum->GetDevice(deviceId.c_str(), dev.GetAddressOf());
+        }
+        if (FAILED(hr)) {
+            Report(ErrCode::E102, L"找不到麦克风设备");
+            return hr;
+        }
+
+        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                           reinterpret_cast<void**>(m_client.ReleaseAndGetAddressOf()));
+        if (FAILED(hr)) {
+            Report(MapAudioDeviceHr(hr), L"激活音频客户端失败");
+            return hr;
+        }
+
+        hr = m_client->GetMixFormat(&m_mix);
+        if (FAILED(hr)) {
+            Report(ErrCode::E102, L"读取混音格式失败");
+            return hr;
+        }
+        m_isFloat = IsFloatFormat(m_mix);
+        m_channels = m_mix->nChannels;
+        m_rate = m_mix->nSamplesPerSec;
+
+        wchar_t desc[192];
+        std::swprintf(desc, 192, L"%s %u Hz / %u ch / %u bit / %s",
+                      m_loopback ? L"loopback" : L"mic", m_rate, m_channels,
+                      m_mix->wBitsPerSample, m_isFloat ? L"float" : L"pcm");
+        m_formatDesc = desc;
+        m_dropped = 0;
+
+        if (!m_event) m_event = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        if (m_loopback) flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        hr = m_client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kBufferMs * 10000, 0, m_mix,
+                                  nullptr);
+        if (FAILED(hr)) {
+            Report(MapAudioDeviceHr(hr), L"初始化音频客户端失败");
+            return hr;
+        }
+        m_client->SetEventHandle(m_event);
+
+        hr = m_client->GetService(__uuidof(IAudioCaptureClient),
+                                  reinterpret_cast<void**>(m_cap.ReleaseAndGetAddressOf()));
+        if (FAILED(hr)) {
+            Report(ErrCode::E102, L"获取采集接口失败");
+            return hr;
+        }
+        hr = m_client->Start();
+        if (FAILED(hr)) {
+            Report(ErrCode::E102, L"启动音频采集失败");
+            return hr;
+        }
+        SS_LOG_INFO("audio: start %s", W2U(m_formatDesc).c_str());
+        return S_OK;
+    }
+
+    void Stop() override {
+        if (m_client) {
+            m_client->Stop();
+            m_client.Reset();
+        }
+        m_cap.Reset();
+        if (m_mix) {
+            CoTaskMemFree(m_mix);
+            m_mix = nullptr;
+        }
+        if (m_event) {
+            ::CloseHandle(m_event);
+            m_event = nullptr;
+        }
+        m_carry.clear();
+    }
+
+    int Read(i16* dst, int frames, u32 timeoutMs) override {
+        if (!m_cap || !dst || frames <= 0) return 0;
+        int produced = 0;
+
+        // 先吐出上次残留
+        if (!m_carry.empty()) {
+            const int n = std::min<int>((int)(m_carry.size() / 2), frames);
+            std::memcpy(dst, m_carry.data(), (size_t)n * 2 * sizeof(i16));
+            m_carry.erase(m_carry.begin(), m_carry.begin() + (size_t)n * 2);
+            produced += n;
+            if (produced >= frames) return produced;
+        }
+
+        ::WaitForSingleObject(m_event, timeoutMs);
+
+        for (;;) {
+            UINT32 packet = 0;
+            if (FAILED(m_cap->GetNextPacketSize(&packet)) || packet == 0) break;
+            BYTE* data = nullptr;
+            UINT32 got = 0;
+            DWORD flags = 0;
+            if (FAILED(m_cap->GetBuffer(&data, &got, &flags, nullptr, nullptr))) break;
+
+            if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
+                AppendConverted(data, got);
+            } else {
+                m_carry.insert(m_carry.end(), (size_t)got * 2, (i16)0);
+            }
+            m_cap->ReleaseBuffer(got);
+
+            const int n = std::min<int>((int)(m_carry.size() / 2), frames - produced);
+            if (n > 0) {
+                std::memcpy(dst + (size_t)produced * 2, m_carry.data(), (size_t)n * 2 * sizeof(i16));
+                m_carry.erase(m_carry.begin(), m_carry.begin() + (size_t)n * 2);
+                produced += n;
+            }
+            if (produced >= frames) break;
+        }
+        return produced;
+    }
+
+private:
+    void Report(ErrCode code, const std::wstring& detail) {
+        SS_LOG_ERROR("%s %s", W2U(ErrName(code)).c_str(), W2U(detail).c_str());
+        if (m_sink) m_sink(code, detail);
+    }
+
+    // 统一转成 48k/2ch/16bit。混音格式通常是 48k float，因此常态路径是
+    // "float32 -> int16 + 单声道复制"，不需要重采样。
+    void AppendConverted(const BYTE* data, UINT32 frames) {
+        const bool needResample = (m_rate != 48000);
+        if (needResample) {
+            // M1 暂不实现重采样：设备混音率非 48k 时告警一次并丢样本
+            static bool warned = false;
+            if (!warned) {
+                SS_LOG_WARN("audio: 设备 %u Hz ≠ 48000，M1 未实现重采样（M2 接入 MF Resampler）",
+                            m_rate);
+                warned = true;
+            }
+            m_dropped += frames;
+            return;
+        }
+        m_carry.reserve(m_carry.size() + (size_t)frames * 2);
+        if (m_isFloat) {
+            const float* f = reinterpret_cast<const float*>(data);
+            for (UINT32 i = 0; i < frames; ++i) {
+                if (m_channels == 1) {
+                    const i16 s = ToS16(f[i]);
+                    m_carry.push_back(s);
+                    m_carry.push_back(s);
+                } else {
+                    m_carry.push_back(ToS16(f[(size_t)i * m_channels]));
+                    m_carry.push_back(ToS16(f[(size_t)i * m_channels + 1]));
+                }
+            }
+        } else {
+            const i16* p = reinterpret_cast<const i16*>(data);
+            for (UINT32 i = 0; i < frames; ++i) {
+                if (m_channels == 1) {
+                    m_carry.push_back(p[i]);
+                    m_carry.push_back(p[i]);
+                } else {
+                    m_carry.push_back(p[(size_t)i * m_channels]);
+                    m_carry.push_back(p[(size_t)i * m_channels + 1]);
+                }
+            }
+        }
+    }
+
+    ComPtr<IMMDeviceEnumerator> m_enum;
+    ComPtr<IAudioClient> m_client;
+    ComPtr<IAudioCaptureClient> m_cap;
+    WAVEFORMATEX* m_mix = nullptr;
+    HANDLE m_event = nullptr;
+
+    bool m_loopback = false;
+    bool m_isFloat = true;
+    u32 m_channels = 1;
+    u32 m_rate = 48000;
+    std::wstring m_formatDesc;
+    std::vector<i16> m_carry;
+    std::atomic<u64> m_dropped{0};
+    ErrorSink m_sink;
+};
+
+}  // namespace
+
+std::unique_ptr<IAudioSource> CreateWasapiAudioSource() {
+    return std::make_unique<WasapiAudioSource>();
+}
+
+}  // namespace ss

@@ -1,0 +1,766 @@
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#include "ss/smoke.h"
+
+#include "ss/cfr.h"
+#include "ss/icompositor.h"
+#include "ss/icodec.h"
+#include "ss/istreamer.h"
+#include "ss/isource.h"
+#include "ss/gpu.h"
+#include "ss/log.h"
+
+#include <winrt/base.h>
+#include <d3d11.h>
+#include <mfapi.h>
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace ss {
+
+namespace {
+
+struct FileWriter {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    u64 bytes = 0;
+
+    bool Open(const std::wstring& path) {
+        h = ::CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        return h != INVALID_HANDLE_VALUE;
+    }
+    bool Write(const void* p, size_t n) {
+        if (h == INVALID_HANDLE_VALUE) return false;
+        DWORD w = 0;
+        if (!::WriteFile(h, p, (DWORD)n, &w, nullptr)) return false;
+        bytes += w;
+        return w == n;
+    }
+    bool WriteVec(const std::vector<u8>& v) { return Write(v.data(), v.size()); }
+    void Close() {
+        if (h != INVALID_HANDLE_VALUE) {
+            ::CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+        }
+    }
+    ~FileWriter() { Close(); }
+};
+
+bool CreateDevice(ComPtr<ID3D11Device>& dev, ComPtr<ID3D11DeviceContext>& ctx) {
+    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+                                  D3D_FEATURE_LEVEL_10_1};
+    D3D_FEATURE_LEVEL got{};
+    HRESULT hr = ::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                     D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, _countof(levels),
+                                     D3D11_SDK_VERSION, dev.GetAddressOf(), &got,
+                                     ctx.GetAddressOf());
+    if (FAILED(hr)) {
+        SS_LOG_ERROR("smoke: D3D11CreateDevice %s", FormatHr(hr).c_str());
+        return false;
+    }
+    SS_LOG_INFO("smoke: feature level 0x%04X", (unsigned)got);
+    return true;
+}
+
+bool DumpNv12(ID3D11DeviceContext* ctx, ID3D11Texture2D* nv12, ID3D11Texture2D* staging,
+              FileWriter& out, u32 w, u32 h, std::vector<u8>& scratch) {
+    ctx->CopyResource(staging, nv12);
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) return false;
+    const u8* src = (const u8*)m.pData;
+    const size_t ySize = (size_t)w * h;
+    if (scratch.size() < ySize + ySize / 2) scratch.resize(ySize + ySize / 2);
+    for (u32 y = 0; y < h; ++y)
+        std::memcpy(scratch.data() + (size_t)y * w, src + (size_t)y * m.RowPitch, w);
+    for (u32 y = 0; y < h / 2; ++y)
+        std::memcpy(scratch.data() + ySize + (size_t)y * w,
+                    src + (size_t)(h + y) * m.RowPitch, w);
+    ctx->Unmap(staging, 0);
+    return out.Write(scratch.data(), ySize + ySize / 2);
+}
+
+// 发送线程：网络 I/O 绝不阻塞管线。队列满时丢最旧（宁可断 GOP 也不无限涨内存），
+// 并在日志里暴露丢弃计数——这是链路跟不上的唯一可信信号。
+struct Sender {
+    IStreamer* s = nullptr;
+    std::mutex mu;
+    std::condition_variable cv;
+    struct Item {
+        std::vector<u8> tag;
+        bool video = false;
+    };
+    std::deque<Item> q;
+    size_t maxTags = 400;
+    std::thread th;
+    bool run = false;
+    std::atomic<u64> sentTags{0}, droppedTags{0}, sentBytes{0};
+    std::atomic<bool> failed{false};
+    double sendSum = 0, sendMax = 0;
+    u64 sendN = 0;
+
+    void Start(IStreamer* streamer) {
+        s = streamer;
+        run = true;
+        th = std::thread([this] {
+            for (;;) {
+                std::vector<u8> tag;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv.wait(lk, [this] { return !q.empty() || !run; });
+                    if (!run && q.empty()) break;
+                    tag = std::move(q.front().tag);
+                    q.pop_front();
+                }
+                if (failed.load()) continue;
+                if (!s || FAILED(s->Send(tag))) {
+                    failed = true;
+                    SS_LOG_ERROR("sender: 推流发送失败，后续数据不再发送");
+                    continue;
+                }
+                sentBytes += tag.size();
+                sentTags.fetch_add(1);
+            }
+        });
+    }
+
+    void Push(std::vector<u8>&& tag, bool video) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (q.size() >= maxTags) {
+                // 拥塞时优先丢视频：音频断了听众立刻察觉，视频丢几帧只是花一下
+                bool dropped = false;
+                for (auto it = q.begin(); it != q.end(); ++it) {
+                    if (it->video) {
+                        q.erase(it);
+                        droppedTags.fetch_add(1);
+                        dropped = true;
+                        break;
+                    }
+                }
+                if (!dropped) {
+                    q.pop_front();
+                    droppedTags.fetch_add(1);
+                }
+            }
+            q.push_back(Item{std::move(tag), video});
+        }
+        cv.notify_one();
+    }
+
+    size_t Depth() {
+        std::lock_guard<std::mutex> lk(mu);
+        return q.size();
+    }
+
+    void Stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            run = false;
+            q.clear();          // 丢弃未发送的积压，停止要快
+        }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+    }
+};
+// 音频线程与主管线之间的 PCM 交接（48k/2ch/s16）
+struct PcmQueue {
+    std::mutex mu;
+    std::deque<i16> data;
+    size_t capSamples = 48000;
+    u64 dropped = 0;
+
+    void Push(const i16* p, int frames) {
+        std::lock_guard<std::mutex> lk(mu);
+        const size_t total = data.size() / 2 + (size_t)frames;
+        if (total > capSamples && !data.empty()) {
+            size_t drop = total - capSamples;
+            if (drop > data.size() / 2) drop = data.size() / 2;
+            data.erase(data.begin(), data.begin() + (long)(drop * 2));
+            dropped += drop;
+        }
+        data.insert(data.end(), p, p + (size_t)frames * 2);
+    }
+    size_t Drain(i16* dst, size_t maxFrames) {
+        std::lock_guard<std::mutex> lk(mu);
+        const size_t avail = data.size() / 2;
+        const size_t n = (avail < maxFrames) ? avail : maxFrames;
+        if (n) {
+            std::copy(data.begin(), data.begin() + (long)(n * 2), dst);
+            data.erase(data.begin(), data.begin() + (long)(n * 2));
+        }
+        return n;
+    }
+};
+
+}  // namespace
+
+const wchar_t* RunStateText(RunState s) {
+    switch (s) {
+        case RunState::Idle: return L"未推流";
+        case RunState::Connecting: return L"连接中…";
+        case RunState::Streaming: return L"推流中";
+        case RunState::Stopping: return L"正在停止…";
+        case RunState::Error: return L"错误";
+    }
+    return L"未推流";
+}
+
+static std::mutex g_gpuLock;
+
+int RunSmoke(const SmokeOptions& opt) {
+    SetGpuLock(&g_gpuLock);
+    auto SetState = [&](RunState s) {
+        if (opt.onState) opt.onState(s);
+    };
+    auto Fail = [&](ErrCode c, const std::wstring& d) {
+        if (opt.onError) opt.onError(c, d);
+    };
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    } catch (winrt::hresult_error const& e) {
+        SS_LOG_WARN("smoke: init_apartment %s（可能已初始化）", FormatHr(e.code()).c_str());
+    }
+    HRESULT hr = ::MFStartup(MF_VERSION, MFSTARTUP_FULL);
+    if (FAILED(hr)) {
+        SS_LOG_ERROR("smoke: MFStartup %s", FormatHr(hr).c_str());
+        return 1;
+    }
+
+    int rc = 1;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    std::unique_ptr<IDesktopSource> desktop;
+    std::unique_ptr<ICameraSource> camera;
+    std::unique_ptr<IAudioSource> audio;
+    std::unique_ptr<IVideoCompositor> comp;
+    std::unique_ptr<IVideoEncoder> venc;
+    std::unique_ptr<IAudioEncoder> aenc;
+    std::unique_ptr<IFlvMuxer> mux;
+    std::unique_ptr<IStreamer> strm;
+    Sender sender;
+    std::thread audioThread;
+    std::atomic<bool> audioRun{false};
+    std::atomic<u64> audioFrames{0};
+    std::atomic<double> audioPeak{0};
+    PcmQueue pcmQ;
+    FileWriter pcmFile;
+    FileWriter out;
+    FileWriter flv;
+    FileWriter meta;
+
+    RawFrame lastDesktop, lastCamera;
+    bool haveDesktop = false, haveCamera = false;
+    u64 written = 0, emptyTicks = 0, tags = 0, videoPkts = 0, audioPkts = 0, sentBytes = 0;
+    double composeMs = 0, dumpMs = 0;
+    bool videoCfgWritten = false, audioCfgWritten = false;
+
+    do {
+        if (!CreateDevice(dev, ctx)) break;
+
+        // ---- 桌面 ----
+        desktop = CreateWgcDesktopSource();
+        if (!desktop) break;
+        desktop->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+            SS_LOG_ERROR("desktop error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
+            Fail(c, d);
+            SetState(RunState::Error);
+        });
+        if (FAILED(desktop->AttachDevice(dev.Get()))) break;
+        std::vector<MonitorInfo> mons;
+        desktop->EnumerateMonitors(mons);
+        for (auto& m : mons)
+            SS_LOG_INFO("monitor[%d] %s %dx%d primary=%d", m.index, W2U(m.deviceName).c_str(),
+                        m.Width(), m.Height(), m.isPrimary ? 1 : 0);
+        if (FAILED(desktop->Start(opt.monitorIndex, opt.fps))) break;
+
+        // ---- 摄像头（可选）----
+        if (opt.useCamera) {
+            camera = CreateMfCameraSource();
+            if (camera) {
+                camera->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                    SS_LOG_ERROR("camera error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
+                    Fail(c, d);
+                });
+                if (FAILED(camera->AttachDevice(dev.Get()))) {
+                    SS_LOG_ERROR("smoke: camera AttachDevice 失败");
+                    camera.reset();
+                } else {
+                    bool converted = false;
+                    if (FAILED(camera->Start(opt.cameraId, converted))) {
+                        SS_LOG_ERROR("smoke: 摄像头启动失败，改为纯桌面");
+                        camera.reset();
+                    } else {
+                        SS_LOG_INFO("smoke: camera started converted=%d", converted ? 1 : 0);
+                    }
+                }
+            }
+        }
+
+        // ---- 麦克风（可选）----
+        // ---- 声音：麦克风 / 系统声音，可同时开启 ----
+        if (opt.useMic || opt.useSystemAudio) {
+            std::unique_ptr<IAudioSource> mic, sys;
+            if (opt.useMic) {
+                mic = CreateWasapiAudioSource();
+                if (mic) {
+                    mic->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                        SS_LOG_ERROR("mic error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
+                        Fail(c, d);
+                    });
+                    if (FAILED(mic->Start(opt.micId))) {
+                        SS_LOG_ERROR("smoke: 麦克风启动失败");
+                        mic.reset();
+                    }
+                }
+            }
+            if (opt.useSystemAudio) {
+                sys = CreateWasapiAudioSource();
+                if (sys) {
+                    sys->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                        SS_LOG_ERROR("loopback error %s: %s", W2U(ErrName(c)).c_str(),
+                                     W2U(d).c_str());
+                        Fail(c, d);
+                    });
+                    if (FAILED(sys->Start(kLoopbackDeviceId))) {
+                        SS_LOG_ERROR("smoke: 系统声音启动失败");
+                        sys.reset();
+                    }
+                }
+            }
+            bool needPump = false;
+            if (mic && sys) {
+                audio = CreateMixedAudioSource(std::move(mic), std::move(sys));
+                needPump = true;
+            } else if (mic) {
+                audio = std::move(mic);
+            } else if (sys) {
+                audio = std::move(sys);
+            }
+            if (audio && needPump) audio->Start(L"");
+            if (!audio) SS_LOG_WARN("smoke: 没有可用的声音源，将推送纯视频");
+        }
+        // ---- 合成器 ----
+        comp = CreateD3DCompositor();
+        hr = comp->Init(dev.Get(), ctx.Get(), (u32)opt.width, (u32)opt.height, opt.pip);
+        if (FAILED(hr)) {
+            SS_LOG_ERROR("smoke: compositor init %s", FormatHr(hr).c_str());
+            break;
+        }
+
+        // ---- 输出目标 ----
+        const bool wantNv12 = !opt.outFile.empty();
+        const bool wantFlv = !opt.flvFile.empty();
+        const bool wantRtmp = !opt.rtmpUrl.empty();
+        if (wantNv12 && !out.Open(opt.outFile)) {
+            SS_LOG_ERROR("smoke: 无法创建 NV12 输出");
+            break;
+        }
+        if (wantNv12) meta.Open(opt.outFile + L".meta.txt");
+
+        // 统一的"打一个 FLV tag 出去"的出口：文件 / RTMP 可同时存在
+        auto SinkTag = [&](const std::vector<u8>& tag) {
+            if (flv.h != INVALID_HANDLE_VALUE) flv.WriteVec(tag);
+            if (strm) sender.Push(std::vector<u8>(tag), (tag[0] & 0x1F) == 9);
+            ++tags;
+        };
+
+        // ---- 编码器 ----
+        if (wantFlv || wantRtmp) {
+            venc = CreateMfH264Encoder();
+            if (!venc) break;
+            venc->AttachDevice(dev.Get(), ctx.Get());
+            std::vector<u8> avcC;
+            hr = venc->Init((u32)opt.width, (u32)opt.height, (u32)opt.fps, opt.videoKbps, avcC);
+            if (FAILED(hr)) {
+                SS_LOG_ERROR("smoke: 视频编码器初始化失败 %s", FormatHr(hr).c_str());
+                break;
+            }
+
+            std::vector<u8> asc;
+            if (audio) {
+                aenc = CreateMfAacEncoder();
+                if (aenc) {
+                    hr = aenc->Init(opt.audioKbps, asc);
+                    if (FAILED(hr)) {
+                        SS_LOG_ERROR("smoke: 音频编码器初始化失败，改为纯视频");
+                        aenc.reset();
+                    }
+                }
+            }
+
+            mux = CreateFlvMuxer();
+            mux->SetVideoConfig(avcC, (u32)opt.width, (u32)opt.height, (u32)opt.fps);
+            if (aenc) mux->SetAudioConfig(asc, fmt::kAacSampleRate, fmt::kAacChannels);
+
+            if (wantFlv) {
+                if (!flv.Open(opt.flvFile)) {
+                    SS_LOG_ERROR("smoke: 无法创建 FLV 输出");
+                    break;
+                }
+                flv.WriteVec(mux->Header());   // 文件才需要 FLV 头；RTMP 用握手代替
+            }
+
+            // ---- RTMP ----
+            if (wantRtmp) {
+                SetState(RunState::Connecting);
+                strm = CreateRtmpStreamer();
+                if (!strm) break;
+                strm->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                    SS_LOG_ERROR("rtmp error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
+                    Fail(c, d);
+                });
+                hr = strm->Connect(opt.rtmpUrl, opt.rtmpKey, 8000);
+                if (FAILED(hr)) {
+                    SS_LOG_ERROR("smoke: RTMP 连接失败");
+                    strm.reset();
+                    break;
+                }
+                hr = strm->Publish(std::string());
+                if (FAILED(hr)) {
+                    SS_LOG_ERROR("smoke: RTMP 发布失败");
+                    strm.reset();
+                    break;
+                }
+                sender.Start(strm.get());
+            }
+
+            // 视频 sequence header 必须最先发：某些解码端（如 Owncast 的 ffmpeg）
+            // 在头部解析窗口内看不到 SPS/PPS 就直接放弃。
+            if (!avcC.empty()) {
+                EncodedPacket cfg;
+                cfg.isConfig = true;
+                cfg.data = avcC;
+                SinkTag(mux->VideoTag(cfg));
+                videoCfgWritten = true;
+            }
+            SinkTag(mux->Metadata());
+            mux->SetBitrateHint((u32)opt.videoKbps, (u32)(aenc ? opt.audioKbps : 0));
+            if (aenc && !asc.empty()) {
+                EncodedPacket cfg;
+                cfg.isConfig = true;
+                cfg.data = asc;
+                SinkTag(mux->AudioTag(cfg));
+                audioCfgWritten = true;
+            }
+            SS_LOG_INFO("smoke: 编码输出 avcC=%zu asc=%zu flv=%d rtmp=%d", avcC.size(), asc.size(),
+                        wantFlv ? 1 : 0, wantRtmp ? 1 : 0);
+        }
+
+        // ---- 音频线程 ----
+        if (audio) {
+            if (wantNv12) pcmFile.Open(opt.outFile + L".pcm");
+            audioRun = true;
+            audioThread = std::thread([&] {
+                std::vector<i16> buf(1024 * 2);
+                while (audioRun.load(std::memory_order_relaxed)) {
+                    int n = audio->Read(buf.data(), 1024, 100);
+                    if (n <= 0) continue;
+                    audioFrames.fetch_add((u64)n, std::memory_order_relaxed);
+                    double peak = audioPeak.load(std::memory_order_relaxed);
+                    for (int i = 0; i < n * 2; ++i) {
+                        double v = std::abs((double)buf[i]) / 32768.0;
+                        if (v > peak) peak = v;
+                    }
+                    audioPeak.store(peak, std::memory_order_relaxed);
+                    if (pcmFile.h != INVALID_HANDLE_VALUE)
+                        pcmFile.Write(buf.data(), (size_t)n * 2 * sizeof(i16));
+                    if (aenc) pcmQ.Push(buf.data(), n);
+                }
+            });
+        }
+
+        // ---- NV12 暂存纹理 ----
+        ComPtr<ID3D11Texture2D> staging;
+        std::vector<u8> scratch;
+        if (wantNv12) {
+            D3D11_TEXTURE2D_DESC sd{};
+            sd.Width = (UINT)opt.width;
+            sd.Height = (UINT)opt.height;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_NV12;
+            sd.SampleDesc = {1, 0};
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(dev->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()))) {
+                SS_LOG_ERROR("smoke: 创建暂存纹理失败");
+                break;
+            }
+        }
+
+        // 等桌面首帧再启动计时
+        for (int i = 0; i < 200 && !haveDesktop; ++i) {
+            RawFrame df;
+            if (desktop->TryGetLatest(df)) {
+                lastDesktop = std::move(df);
+                haveDesktop = true;
+            } else {
+                ::Sleep(10);
+            }
+        }
+        if (!haveDesktop) {
+            SS_LOG_ERROR("smoke: 2 秒内没有采到桌面帧");
+            break;
+        }
+
+        CfrPacer pacer;
+        if (!pacer.Init(opt.fps)) break;
+
+        const i64 totalTicks = (i64)opt.seconds * opt.fps;
+        std::string ptsCsv;
+        std::vector<i16> audioBuf(48000 * 2);
+
+        SS_LOG_INFO("smoke: 开始 %d 秒 @%dfps %dx%d pip=%d flv=%d rtmp=%d", opt.seconds, opt.fps,
+                    opt.width, opt.height, opt.pip ? 1 : 0, wantFlv ? 1 : 0, wantRtmp ? 1 : 0);
+        SetState(wantRtmp ? RunState::Streaming : RunState::Idle);
+
+        // 指标统计窗口
+        u64 statFrames = 0;
+        double sumGet = 0, sumComp = 0, sumSub = 0, sumAud = 0;
+        double maxGet = 0, maxSub = 0;
+        u64 perfN = 0;
+        u64 lastPerfMs = ::GetTickCount64();
+        u64 lastSendMs = ::GetTickCount64();
+        u64 statSentBytes = 0;
+        u64 lastStatMs = ::GetTickCount64();
+
+        i64 tick = pacer.WaitNext();
+        while ((totalTicks <= 0 || tick < totalTicks) &&
+               !(opt.cancel && opt.cancel->load(std::memory_order_relaxed))) {
+            // 推流中途断开：立刻按 E302 结束，不继续编码空转
+            if (strm && sender.failed.load()) {
+                SS_LOG_ERROR("%s 推流中途断开（E302）", W2U(ErrName(ErrCode::E302)).c_str());
+                rc = 2;
+                break;
+            }
+            const i64 tA0 = QpcNow100ns();
+            if (aenc) {
+                const size_t n = pcmQ.Drain(audioBuf.data(), 4800);
+                if (n > 0) {
+                    aenc->Submit(audioBuf.data(), (int)n, 0);
+                    EncodedPacket ap;
+                    while (aenc->Poll(ap)) {
+                        if (!ap.isConfig) {
+                            SinkTag(mux->AudioTag(ap));
+                            ++audioPkts;
+                            audioCfgWritten = true;
+                        }
+                    }
+                }
+            }
+            const i64 tA1 = QpcNow100ns();
+
+            const i64 tG0 = QpcNow100ns();
+            RawFrame df;
+            if (desktop->TryGetLatest(df)) {
+                lastDesktop = std::move(df);
+                haveDesktop = true;
+            }
+            if (camera) {
+                RawFrame cf;
+                if (camera->TryGetLatest(cf)) {
+                    lastCamera = std::move(cf);
+                    haveCamera = true;
+                }
+            }
+
+            const i64 tG1 = QpcNow100ns();
+
+            if (haveDesktop) {
+                ID3D11Texture2D* nv12 = nullptr;
+                const i64 t0 = QpcNow100ns();
+                hr = comp->Compose(lastDesktop.tex.Get(),
+                                   (opt.pip && haveCamera) ? lastCamera.tex.Get() : nullptr, &nv12);
+                const i64 t1 = QpcNow100ns();
+                if (SUCCEEDED(hr) && nv12) {
+                    if (wantNv12 &&
+                        DumpNv12(ctx.Get(), nv12, staging.Get(), out, (u32)opt.width,
+                                 (u32)opt.height, scratch)) {
+                        ++written;
+                        ptsCsv += std::to_string(pacer.Pts100(tick) / 10000);
+                        ptsCsv += ',';
+                    }
+                    if (venc) {
+                        venc->Submit(nv12, pacer.Pts100(tick));
+                        EncodedPacket vp;
+                        while (venc->Poll(vp)) {
+                            if (vp.isConfig) {
+                                if (!videoCfgWritten) {
+                                    SinkTag(mux->VideoTag(vp));
+                                    videoCfgWritten = true;
+                                }
+                                continue;
+                            }
+                            SinkTag(mux->VideoTag(vp));
+                            ++videoPkts;
+                            ++statFrames;
+                        }
+                    }
+                }
+                composeMs += (double)(t1 - t0) / 10000.0;
+                dumpMs += (double)(QpcNow100ns() - t1) / 10000.0;
+
+                sumGet += (double)(tG1 - tG0) / 10000.0;
+                sumComp += (double)(t1 - t0) / 10000.0;
+                sumSub += (double)(QpcNow100ns() - t1) / 10000.0;
+                sumAud += (double)(tA1 - tA0) / 10000.0;
+                if (sumGet > 0) {}
+                maxGet = std::max(maxGet, (double)(tG1 - tG0) / 10000.0);
+                maxSub = std::max(maxSub, (double)(QpcNow100ns() - t1) / 10000.0);
+                ++perfN;
+            } else {
+                ++emptyTicks;
+            }
+
+            // 每 5 秒打印一次分段耗时（定位掉帧发生在哪一段）
+            const u64 perfNow = ::GetTickCount64();
+            // 每 5 秒打印一次发送线程开销
+            if (perfNow - lastSendMs >= 5000 && sender.sendN > 0) {
+                SS_LOG_INFO("send: n=%llu %.2f/%.2f ms/tag (均/最大)", (unsigned long long)sender.sendN,
+                            sender.sendSum / (double)sender.sendN, sender.sendMax);
+                sender.sendSum = 0;
+                sender.sendMax = 0;
+                sender.sendN = 0;
+                lastSendMs = perfNow;
+            }
+            if (perfNow - lastPerfMs >= 5000 && perfN > 0) {
+                SS_LOG_INFO(
+                    "perf: n=%llu get=%.2f/%.2f compose=%.2f submit+sink=%.2f/%.2f audio=%.2f "
+                    "(均/最大 ms)",
+                    (unsigned long long)perfN, sumGet / (double)perfN, maxGet,
+                    sumComp / (double)perfN, sumSub / (double)perfN, maxSub,
+                    sumAud / (double)perfN);
+                sumGet = sumComp = sumSub = sumAud = 0;
+                maxGet = maxSub = 0;
+                perfN = 0;
+                lastPerfMs = perfNow;
+            }
+
+            // 每秒汇报一次真实指标
+            const u64 nowMs = ::GetTickCount64();
+            if (nowMs - lastStatMs >= 1000 && opt.onStats) {
+                const double secs = (nowMs - lastStatMs) / 1000.0;
+                RunStats st;
+                st.fps = statFrames / secs;
+                st.frames = videoPkts;
+                const u64 sentNow = sender.sentBytes.load();
+                st.kbps = (u32)((sentNow - statSentBytes) * 8 / 1000.0 / secs);
+                st.droppedTags = sender.droppedTags.load();
+                statFrames = 0;
+                statSentBytes = sentNow;
+                lastStatMs = nowMs;
+                opt.onStats(st);
+            }
+            tick = pacer.WaitNext();
+        }
+
+        // 收尾：冲净编码器
+        if (venc) {
+            venc->Drain();
+            EncodedPacket vp;
+            while (venc->Poll(vp)) {
+                if (vp.isConfig) continue;
+                SinkTag(mux->VideoTag(vp));
+                ++videoPkts;
+            }
+        }
+        if (aenc) {
+            const size_t n = pcmQ.Drain(audioBuf.data(), 4800);
+            if (n > 0) aenc->Submit(audioBuf.data(), (int)n, 0);
+            aenc->Drain();
+            EncodedPacket ap;
+            while (aenc->Poll(ap)) {
+                if (!ap.isConfig) {
+                    SinkTag(mux->AudioTag(ap));
+                    ++audioPkts;
+                }
+            }
+        }
+        if (audio) {
+            audioRun = false;
+            if (audioThread.joinable()) audioThread.join();
+        }
+
+        double peak = audioPeak.load();
+        const double avgCompose = written ? composeMs / written : 0;
+        const double avgDump = written ? dumpMs / written : 0;
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "frames=%llu expected=%lld empty=%llu desktop=%llu camera=%llu "
+                      "compose=%.2fms dump=%.2fms skipped=%lld",
+                      (unsigned long long)written, (long long)totalTicks,
+                      (unsigned long long)emptyTicks,
+                      (unsigned long long)(desktop ? desktop->FrameCount() : 0),
+                      (unsigned long long)(camera ? camera->FrameCount() : 0), avgCompose,
+                      avgDump, (long long)pacer.SkippedTicks());
+        SS_LOG_INFO("smoke: %s", line);
+        SS_LOG_INFO("smoke: audio frames=%llu peak=%.1f dBFS",
+                    (unsigned long long)audioFrames.load(),
+                    peak > 0 ? 20.0 * std::log10(peak) : -999.0);
+        SS_LOG_INFO("smoke: tags=%llu (video=%llu audio=%llu) 已推送 %llu 字节",
+                    (unsigned long long)tags, (unsigned long long)videoPkts,
+                    (unsigned long long)audioPkts, (unsigned long long)sentBytes);
+
+        if (meta.h != INVALID_HANDLE_VALUE) {
+            char hdr[512];
+            std::snprintf(hdr, sizeof(hdr),
+                          "format=nv12\nwidth=%d\nheight=%d\nfps=%d\nframes=%llu\n"
+                          "desktop_frames=%llu\ncamera_frames=%llu\nempty_ticks=%llu\n"
+                          "audio_frames=%llu\naudio_peak_dbfs=%.1f\npts_ms=",
+                          opt.width, opt.height, opt.fps, (unsigned long long)written,
+                          (unsigned long long)(desktop ? desktop->FrameCount() : 0),
+                          (unsigned long long)(camera ? camera->FrameCount() : 0),
+                          (unsigned long long)emptyTicks, (unsigned long long)audioFrames.load(),
+                          peak > 0 ? 20.0 * std::log10(peak) : -999.0);
+            meta.Write(hdr, std::strlen(hdr));
+            meta.Write(ptsCsv.data(), ptsCsv.size());
+            meta.Write("\n", 1);
+        }
+
+        rc = (written > 0 || tags > 0) ? 0 : 1;
+    } while (false);
+
+    if (audioRun) {
+        audioRun = false;
+        if (audioThread.joinable()) audioThread.join();
+    }
+    SetState(RunState::Stopping);
+    SS_LOG_INFO("teardown: 1/5 停发送线程");
+    if (strm) {
+        sender.Stop();
+        SS_LOG_INFO("sender: 已发送 %llu 个 tag / %llu 字节，丢弃 %llu（队列上限 %zu）",
+                    (unsigned long long)sender.sentTags.load(),
+                    (unsigned long long)sender.sentBytes.load(),
+                    (unsigned long long)sender.droppedTags.load(), sender.maxTags);
+        strm->Close();
+    }
+    SS_LOG_INFO("teardown: 2/5 停编码器");
+    venc.reset();
+    aenc.reset();
+    SS_LOG_INFO("teardown: 3/5 停采集");
+    // 三路采集互不依赖，并行停止（WGC 的 session/pool 关闭最慢）
+    std::thread tDesktop([&] {
+        if (desktop) desktop->Stop();
+    });
+    if (camera) camera->Stop();
+    if (audio) audio->Stop();
+    if (tDesktop.joinable()) tDesktop.join();
+    SS_LOG_INFO("teardown: 4/5 关闭 MF");
+    out.Close();
+    meta.Close();
+    pcmFile.Close();
+    flv.Close();
+
+    ::MFShutdown();
+    SS_LOG_INFO("teardown: 5/5 完成");
+    SetState(rc == 0 ? RunState::Idle : RunState::Error);
+    return rc;
+}
+
+}  // namespace ss
