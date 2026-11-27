@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/gui.h"
 
 #include "ss/config.h"
@@ -9,6 +9,7 @@
 #include "ss/url.h"
 
 #include <commctrl.h>
+#include <shellapi.h>
 #include <mfapi.h>
 #include <windows.h>
 
@@ -31,6 +32,12 @@ constexpr int IDC_MIC = 1004;
 constexpr int IDC_MIC_ENABLE = 1010;
 constexpr int IDC_SYS_ENABLE = 1011;
 constexpr int IDC_QUALITY = 1012;
+constexpr int IDC_GITHUB = 1013;
+
+// 链接样式（comctl32 v6 才有 SysLink，本程序无清单，改用静态文本自己画）
+HFONT g_linkFont = nullptr;
+
+constexpr wchar_t kRepoUrl[] = L"https://github.com/delaolao/SimpleStreamer";
 constexpr int IDC_URL = 1005;
 constexpr int IDC_KEY = 1006;
 constexpr int IDC_START = 1007;
@@ -354,7 +361,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mk(L"BUTTON", L"停止", BS_PUSHBUTTON, 216, 354, 80, 26, IDC_STOP);
             EnableWindow(GetDlgItem(hwnd, IDC_STOP), FALSE);
 
-            mk(L"STATIC", L"正在枚举设备…", SS_LEFT | SS_SUNKEN, 12, 396, 536, 24, IDC_STATUS);
+            mk(L"STATIC", L"正在枚举设备…", SS_LEFT | SS_SUNKEN, 12, 396, 412, 24, IDC_STATUS);
+            HWND link = mk(L"STATIC", L"GitHub 仓库", SS_NOTIFY | SS_CENTERIMAGE,
+                         434, 398, 114, 20, IDC_GITHUB);
+            if (link && g_linkFont) SendMessageW(link, WM_SETFONT, (WPARAM)g_linkFont, TRUE);
             FillQuality();
             EnumerateAsync(hwnd);
             return 0;
@@ -420,9 +430,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RefreshStatus();
             return 0;
         }
+        case WM_CTLCOLORSTATIC: {
+            HWND child = (HWND)lp;
+            if (::GetDlgCtrlID(child) == IDC_GITHUB) {
+                ::SetTextColor((HDC)wp, RGB(0x0B, 0x5C, 0xD5));
+                ::SetBkMode((HDC)wp, TRANSPARENT);
+                return (LRESULT)::GetSysColorBrush(COLOR_BTNFACE);
+            }
+            break;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lp) == HTCLIENT && ::GetDlgCtrlID((HWND)wp) == IDC_GITHUB) {
+                ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
+        case WM_NOTIFY: {
+            const NMHDR* hdr = (const NMHDR*)lp;
+            if (hdr && hdr->idFrom == IDC_GITHUB &&
+                (hdr->code == NM_CLICK || hdr->code == NM_RETURN)) {
+                const NMLINK* link = (const NMLINK*)lp;
+                const wchar_t* url =
+                    (link->item.szUrl[0]) ? link->item.szUrl : kRepoUrl;
+                ::ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            return 0;
+        }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
-            if (id == IDC_MIC_ENABLE && HIWORD(wp) == BN_CLICKED) {
+            if (id == IDC_GITHUB && HIWORD(wp) == STN_CLICKED) {
+                ::ShellExecuteW(nullptr, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            } else if (id == IDC_MIC_ENABLE && HIWORD(wp) == BN_CLICKED) {
                 EnableWindow(GetDlgItem(hwnd, IDC_MIC),
                              IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED);
             } else if (id == IDC_START && HIWORD(wp) == BN_CLICKED) StartStream(hwnd);
@@ -462,8 +501,23 @@ int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& aut
     ConfigLoadResult loaded = LoadConfig(JoinPath(ExeDir(), L"config.ini"));
     g_cfg = loaded.cfg;
 
+    {
+        LOGFONTW lf{};
+        ::GetObjectW(::GetStockObject(DEFAULT_GUI_FONT), sizeof(lf), &lf);
+        lf.lfUnderline = TRUE;
+        g_linkFont = ::CreateFontIndirectW(&lf);
+    }
+
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
+
+
+    // 应用图标：从 exe 资源取（16/24/32 是去掉文字的简化版，见 resources/app.rc）
+    HICON appIcon = (HICON)::LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0,
+                                      LR_DEFAULTSIZE | LR_SHARED);
+    HICON appIconSm = (HICON)::LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                       GetSystemMetrics(SM_CXSMICON),
+                                       GetSystemMetrics(SM_CYSMICON), LR_SHARED);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -472,7 +526,8 @@ int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& aut
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"SimpleStreamerWnd";
-    wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIcon = appIcon ? appIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = appIconSm ? appIconSm : nullptr;
     if (!RegisterClassExW(&wc)) return 1;
 
     RECT rc{0, 0, 560, 432};
@@ -482,6 +537,9 @@ int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& aut
                                 CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                                 rc.bottom - rc.top, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
+
+    if (appIcon) ::SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)appIcon);
+    if (appIconSm) ::SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)appIconSm);
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
