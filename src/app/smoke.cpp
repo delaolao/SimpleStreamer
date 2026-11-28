@@ -221,6 +221,10 @@ int RunSmoke(const SmokeOptions& opt) {
     auto Fail = [&](ErrCode c, const std::wstring& d) {
         if (opt.onError) opt.onError(c, d);
     };
+    // 可选源失效只降级，不算推流失败（§3.8）：桌面 + 其余声音继续。
+    auto Degrade = [&](ErrCode c, const std::wstring& d) {
+        if (opt.onDegraded) opt.onDegraded(c, d);
+    };
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
     } catch (winrt::hresult_error const& e) {
@@ -285,7 +289,7 @@ int RunSmoke(const SmokeOptions& opt) {
             if (camera) {
                 camera->SetErrorSink([&](ErrCode c, const std::wstring& d) {
                     SS_LOG_ERROR("camera error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
-                    Fail(c, d);
+                    Degrade(c, d);
                 });
                 if (FAILED(camera->AttachDevice(dev.Get()))) {
                     SS_LOG_ERROR("smoke: camera AttachDevice 失败");
@@ -311,7 +315,7 @@ int RunSmoke(const SmokeOptions& opt) {
                 if (mic) {
                     mic->SetErrorSink([&](ErrCode c, const std::wstring& d) {
                         SS_LOG_ERROR("mic error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
-                        Fail(c, d);
+                        Degrade(c, d);
                     });
                     if (FAILED(mic->Start(opt.micId))) {
                         SS_LOG_ERROR("smoke: 麦克风启动失败");
@@ -325,7 +329,7 @@ int RunSmoke(const SmokeOptions& opt) {
                     sys->SetErrorSink([&](ErrCode c, const std::wstring& d) {
                         SS_LOG_ERROR("loopback error %s: %s", W2U(ErrName(c)).c_str(),
                                      W2U(d).c_str());
-                        Fail(c, d);
+                        Degrade(c, d);
                     });
                     if (FAILED(sys->Start(kLoopbackDeviceId))) {
                         SS_LOG_ERROR("smoke: 系统声音启动失败");

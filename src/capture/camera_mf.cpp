@@ -1,4 +1,4 @@
-﻿#include "ss/isource.h"
+#include "ss/isource.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
 
@@ -233,6 +233,7 @@ private:
 
     void Loop() {
         int ring = 0;
+        bool lost = false;
         while (m_run.load(std::memory_order_relaxed)) {
             DWORD idx = 0, flags = 0;
             LONGLONG ts = 0;
@@ -240,10 +241,19 @@ private:
             HRESULT hr = m_reader->ReadSample(kFirstVideo, 0, &idx,
                                               &flags, &ts, sample.GetAddressOf());
             if (FAILED(hr)) {
-                if (m_run.load()) Report(MapCameraOpenHr(hr), L"读取摄像头帧失败");
+                if (m_run.load()) {
+                    Report(MapCameraOpenHr(hr), L"读取摄像头帧失败");
+                    lost = true;
+                }
                 break;
             }
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+                if (m_run.load()) {
+                    Report(ErrCode::E104, L"摄像头已断开");
+                    lost = true;
+                }
+                break;
+            }
             if (flags & MF_SOURCE_READERF_STREAMTICK) continue;
             if (!sample) continue;
 
@@ -273,6 +283,16 @@ private:
                 ring = (ring + 1) % 3;
             }
             buf->Unlock();
+        }
+
+        if (lost) {
+            // 必须释放 SourceReader：摄像头被别的程序独占后读帧会持续失败，
+            // 不释放的话本进程会一直占着设备，用户即使关掉占用方也无法恢复
+            // （实测 Chrome 关掉后 SimpleStreamer 仍报 "Could not RenderStream"）。
+            m_run = false;
+            m_reader.Reset();
+            std::lock_guard<std::mutex> lk(m_mu);
+            m_pending = RawFrame();   // 由上层按 E104「画面已冻结」降级
         }
     }
 

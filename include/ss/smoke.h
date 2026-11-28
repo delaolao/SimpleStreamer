@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // 采集→合成→编码→输出的运行器。
 // CLI（--smoke）与 GUI 共用同一条管线：GUI 传 cancel 指针与状态回调即可。
 #include "ss/common.h"
@@ -47,7 +47,12 @@ struct SmokeOptions {
     // ---- GUI 用 ----
     std::atomic<bool>* cancel = nullptr;
     std::function<void(RunState)> onState;
+    // 致命错误：推流已无法继续（桌面采集 / 编码器 / RTMP / 配置）
     std::function<void(ErrCode, const std::wstring&)> onError;
+    // 可选源降级：摄像头 / 麦克风 / 系统声音失效，管线继续跑（纯桌面、单路声音）。
+    // 与 onError 分开是必须的：老师最常见的场景就是摄像头被别的程序占着，
+    // 此时纯桌面照推才是对的行为，不能因此把界面判死（§3.8 分级降级）。
+    std::function<void(ErrCode, const std::wstring&)> onDegraded;
     std::function<void(const RunStats&)> onStats;
 };
 

@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/gui.h"
 
 #include "ss/config.h"
@@ -47,8 +47,9 @@ constexpr int IDC_STATUS = 1009;
 constexpr UINT WM_APP_DEVICES = WM_APP + 1;   // LPARAM = Devices*
 constexpr UINT WM_APP_STATE = WM_APP + 2;     // WPARAM = RunState
 constexpr UINT WM_APP_ERROR = WM_APP + 3;     // LPARAM = std::wstring*
-constexpr UINT WM_APP_DONE = WM_APP + 4;      // WPARAM = exit code
+constexpr UINT WM_APP_DONE = WM_APP + 4;      // WPARAM = exit code, LPARAM = run epoch
 constexpr UINT WM_APP_STATS = WM_APP + 5;     // LPARAM = RunStats*
+constexpr UINT WM_APP_DEGRADED = WM_APP + 6;  // WPARAM = ErrCode, LPARAM = std::wstring*
 
 struct Devices {
     std::vector<MonitorInfo> monitors;
@@ -67,6 +68,11 @@ RunStats g_lastStats;
 RunState g_state = RunState::Idle;
 bool g_errorShown = false;
 std::wstring g_errorStatus;
+// 运行轮次：StopStream 是 detach 收尾，旧线程的 WM_APP_DONE 可能晚于新一轮启动才到达，
+// 靠这个序号丢弃过期消息，否则会把界面 join 到新一轮的线程上（界面假死）。
+int g_runEpoch = 0;
+// 可选源降级提示（如「摄像头不可用」），只进状态栏，不改变运行状态
+std::wstring g_degradedNote;
 
 void SetStatus(const std::wstring& text) {
     if (g_hwnd) SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), text.c_str());
@@ -81,6 +87,8 @@ void RefreshStatus() {
         std::swprintf(buf, 160, L"%s · %.1f fps · %u kbps · 丢弃 %llu", text.c_str(),
                       g_lastStats.fps, g_lastStats.kbps, (unsigned long long)g_lastStats.droppedTags);
         text = buf;
+        // 降级提示跟在指标后面：推流仍在进行，只是少了某一路源
+        if (!g_degradedNote.empty()) text += L" · " + g_degradedNote;
     }
     SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), text.c_str());
 }
@@ -91,6 +99,19 @@ void EnableInputs(bool on) {
         EnableWindow(GetDlgItem(g_hwnd, id), on);
     }
     EnableWindow(GetDlgItem(g_hwnd, IDC_STOP), !on);
+}
+
+// 控件可用性的唯一数据源：一律由 RunState 推导。
+// 以前「开始/停止」的翻转散落在 WM_APP_ERROR 和 WM_APP_DONE 里各管一半，
+// 摄像头这类可选源出错时会翻回「未推流」的按钮态，而管线其实还在推，
+// 于是出现「状态栏推流中、停止键却是灰的」。任何路径都不许再直接调 EnableInputs。
+void SyncUiForState(RunState s) {
+    const bool busy = (s == RunState::Connecting || s == RunState::Streaming ||
+                       s == RunState::Stopping);
+    EnableInputs(!busy);
+    // 「停止」只在真正进行中可点；Stopping 期间禁用，防止重复点击起第二条管线
+    EnableWindow(GetDlgItem(g_hwnd, IDC_STOP),
+                 s == RunState::Connecting || s == RunState::Streaming);
 }
 
 // 画质档位：码率 × 常用上行带宽
@@ -286,16 +307,25 @@ void StartStream(HWND hwnd) {
         auto* msg = new std::wstring(d);
         ::PostMessageW(hwnd, WM_APP_ERROR, (WPARAM)c, (LPARAM)msg);
     };
+    opt.onDegraded = [hwnd](ErrCode c, const std::wstring& d) {
+        auto* msg = new std::wstring(d);
+        ::PostMessageW(hwnd, WM_APP_DEGRADED, (WPARAM)c, (LPARAM)msg);
+    };
 
     g_cancel = false;
     g_running = true;
-    EnableInputs(false);
+    const int epoch = ++g_runEpoch;
+    g_errorShown = false;      // 「同一次推流只弹一次窗」按轮次重置
+    g_errorStatus.clear();
+    g_degradedNote.clear();
+    g_state = RunState::Connecting;
+    SyncUiForState(g_state);
     SetStatus(L"连接中…");
 
-    SS_LOG_INFO("gui: 启动管线线程");
-    g_worker = std::thread([hwnd, opt] {
+    SS_LOG_INFO("gui: 启动管线线程 epoch=%d", epoch);
+    g_worker = std::thread([hwnd, opt, epoch] {
         int rc = RunSmoke(opt);
-        ::PostMessageW(hwnd, WM_APP_DONE, (WPARAM)rc, 0);
+        ::PostMessageW(hwnd, WM_APP_DONE, (WPARAM)rc, (LPARAM)epoch);
     });
 }
 
@@ -382,8 +412,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_APP_STATE: {
             g_state = (RunState)wp;
+            SyncUiForState(g_state);
             RefreshStatus();
-            if (g_state == RunState::Error) EnableInputs(true);
             return 0;
         }
         case WM_APP_STATS: {
@@ -419,14 +449,34 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 MessageBoxW(g_hwnd, body.c_str(), caption.c_str(), MB_OK | MB_ICONWARNING);
             }
             delete tech;
-            EnableInputs(true);
+            // 这里不再动按钮：致命错误之后管线会退出并补一条 WM_APP_DONE，
+            // 由 SyncUiForState 统一收尾。此处抢先 EnableInputs(true) 会在
+            // 「管线其实还在跑」时把停止键点灰。
+            return 0;
+        }
+        case WM_APP_DEGRADED: {
+            auto* tech = (std::wstring*)lp;
+            const ErrCode code = (ErrCode)wp;
+            const ErrMessage m = ErrMessageOf(code);
+            g_degradedNote = std::wstring(m.title) + L"（" + ErrName(code) + L"）";
+            SS_LOG_WARN("gui: 可选源降级 %s: %s", W2U(ErrName(code)).c_str(),
+                        tech ? W2U(*tech).c_str() : "");
+            delete tech;
+            // 不弹窗、不改 g_state、不动按钮：推流继续进行
+            RefreshStatus();
             return 0;
         }
         case WM_APP_DONE: {
+            const int epoch = (int)lp;
+            if (epoch != g_runEpoch) {
+                // 上一轮遗留的收尾消息：绝不能 join，否则会把新一轮的线程 join 死
+                SS_LOG_WARN("gui: 忽略过期 WM_APP_DONE(epoch=%d, 当前=%d)", epoch, g_runEpoch);
+                return 0;
+            }
             if (g_worker.joinable()) g_worker.join();
             g_running = false;
             g_state = (wp == 0) ? RunState::Idle : RunState::Error;
-            EnableInputs(true);
+            SyncUiForState(g_state);
             RefreshStatus();
             return 0;
         }
@@ -466,7 +516,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                              IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED);
             } else if (id == IDC_START && HIWORD(wp) == BN_CLICKED) StartStream(hwnd);
             else if (id == IDC_STOP && HIWORD(wp) == BN_CLICKED) {
-                EnableWindow(GetDlgItem(hwnd, IDC_STOP), FALSE);
+                if (g_state == RunState::Stopping) return 0;   // 防重入
+                g_state = RunState::Stopping;
+                SyncUiForState(g_state);   // 停止键自身先变灰，避免连点
                 StopStream(false);
                 // 由 WM_APP_DONE 收尾
             }
