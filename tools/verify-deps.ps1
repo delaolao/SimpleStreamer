@@ -37,6 +37,9 @@ $allow = @(
     'kernel32.dll', 'user32.dll', 'gdi32.dll', 'advapi32.dll', 'shell32.dll', 'comctl32.dll',
     'ole32.dll', 'oleaut32.dll', 'shlwapi.dll', 'version.dll', 'comdlg32.dll', 'setupapi.dll',
     'd3d11.dll', 'dxgi.dll', 'dcomp.dll', 'd2d1.dll',
+    # 界面观感：窗口圆角（DWM）与主按钮自绘的圆角抗锯齿（GDI+）。
+    # 两者都是 Windows 自带组件（Win10 1809+ 均在位），不随包分发。
+    'dwmapi.dll', 'gdiplus.dll',
     'mfplat.dll', 'mfreadwrite.dll', 'mf.dll', 'mfuuid.dll', 'mfh264enc.dll', 'mfaacenc.dll',
     'ksuser.dll', 'winmm.dll', 'secur32.dll', 'crypt32.dll', 'bcrypt.dll', 'ncrypt.dll',
     'propsys.dll', 'windowscodecs.dll', 'avrt.dll', 'ws2_32.dll', 'mswsock.dll', 'secur32.dll',

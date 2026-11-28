@@ -9,9 +9,14 @@
 #include "ss/url.h"
 
 #include <commctrl.h>
+#include <dwmapi.h>
+#include <gdiplus.h>
 #include <shellapi.h>
 #include <mfapi.h>
 #include <windows.h>
+#include <windowsx.h>
+
+#include <algorithm>
 
 #include <atomic>
 #include <memory>
@@ -73,6 +78,133 @@ std::wstring g_errorStatus;
 int g_runEpoch = 0;
 // 可选源降级提示（如「摄像头不可用」），只进状态栏，不改变运行状态
 std::wstring g_degradedNote;
+
+// ---- DPI 与字体（清单已声明 PerMonitorV2）----
+// 所有坐标一律按 96 DPI 的「逻辑值」书写，由 Sc() 换算成当前监视器的物理像素。
+// 以前既无清单也无 DPI API，系统把整窗按缩放比位图拉伸，150% 屏上全部发糊。
+UINT g_dpi = 96;
+HFONT g_uiFont = nullptr;        // Segoe UI 9pt，按 DPI 缩放
+
+struct LayoutItem {
+    HWND h;
+    int x, y, w, hgt;   // 96 DPI 逻辑坐标
+};
+std::vector<LayoutItem> g_layout;
+
+int Sc(int v) { return ::MulDiv(v, (int)g_dpi, 96); }
+
+void MakeUiFont() {
+    if (g_uiFont) ::DeleteObject(g_uiFont);
+    LOGFONTW lf{};
+    lf.lfHeight = -::MulDiv(9, (int)g_dpi, 72);   // 9pt @ 当前 DPI
+    lf.lfWeight = FW_NORMAL;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lf.lfQuality = CLEARTYPE_QUALITY;
+    lstrcpynW(lf.lfFaceName, L"Segoe UI", LF_FACESIZE);
+    g_uiFont = ::CreateFontIndirectW(&lf);
+
+    if (!g_uiFont) {
+        g_uiFont = (HFONT)::GetStockObject(DEFAULT_GUI_FONT);
+    }
+    // 链接用同一字体加下划线
+    if (g_linkFont) ::DeleteObject(g_linkFont);
+    if (::GetObjectW(g_uiFont, sizeof(lf), &lf) > 0) {
+        lf.lfUnderline = TRUE;
+        g_linkFont = ::CreateFontIndirectW(&lf);
+    }
+}
+
+void RelayoutAll() {
+    for (const auto& it : g_layout) {
+        if (!::IsWindow(it.h)) continue;
+        ::SetWindowPos(it.h, nullptr, Sc(it.x), Sc(it.y), Sc(it.w), Sc(it.hgt),
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+        if (g_uiFont) ::SendMessageW(it.h, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+    }
+}
+
+// Win11 观感：窗口圆角。
+//
+// 关于云母（Mica）：实测不可用，不是参数问题而是机制冲突——
+// 云母要把客户区变成玻璃（DwmExtendFrameIntoClientArea 全 -1），
+// 而本程序用的是经典 GDI 控件，GDI 的不透明绘制无法与 DWM 玻璃正确合成，
+// 结果是文字发灰、分组框标题糊成一片、控件重影。
+// 要上云母就得整个界面改成 D2D/DComp 自绘（即换框架），不在本次范围内。
+void ApplyWin11Chrome(HWND hwnd) {
+    constexpr DWORD kCornerPreference = 33;   // DWMWA_WINDOW_CORNER_PREFERENCE
+    constexpr int kRound = 2;                 // DWMWCP_ROUND
+
+    int corner = kRound;
+    const HRESULT hr = ::DwmSetWindowAttribute(hwnd, kCornerPreference, &corner, sizeof(corner));
+    SS_LOG_INFO("gui: Win11 圆角 %s", SUCCEEDED(hr) ? "ok" : FormatHr(hr).c_str());
+}
+
+// ---- 主操作按钮自绘（强调色）----
+// 原生 v6 按钮永远是灰白底，无法标出「这一步该点这里」。
+// 这里只给「开始推流」做自绘：取系统主题色填充圆角矩形 + 白字，
+// 让整个界面只有一个视觉焦点。用的是 GDI+（系统 DLL），不增加打包依赖。
+COLORREF AccentColor() {
+    DWORD cr = 0;
+    BOOL opaque = FALSE;
+    if (SUCCEEDED(::DwmGetColorizationColor(&cr, &opaque))) {
+        const COLORREF c = RGB((cr >> 16) & 0xFF, (BYTE)((cr >> 8) & 0xFF), (BYTE)(cr & 0xFF));
+        // 极黑/极白的主题色直接当强调色会糊成一片，退回系统高亮色
+        const int lum = (GetRValue(c) * 299 + GetGValue(c) * 587 + GetBValue(c) * 114) / 1000;
+        if (lum > 24 && lum < 232) return c;
+    }
+    return ::GetSysColor(COLOR_HIGHLIGHT);
+}
+
+void AddRoundRect(Gdiplus::GraphicsPath& path, const RECT& r, float rad) {
+    const float x = (float)r.left, y = (float)r.top;
+    const float w = (float)(r.right - r.left), h = (float)(r.bottom - r.top);
+    const float d = rad * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void DrawPrimaryButton(const DRAWITEMSTRUCT* dis) {
+    using namespace Gdiplus;
+
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+
+    const COLORREF ac = AccentColor();
+    BYTE r = GetRValue(ac), g = GetGValue(ac), b = GetBValue(ac);
+    if (disabled) {
+        r = g = b = 0xC8;   // 禁用态：中性灰
+    } else if (pressed) {
+        r = (BYTE)(r * 0.86);   // 按下略微压暗，给出点击反馈
+        g = (BYTE)(g * 0.86);
+        b = (BYTE)(b * 0.86);
+    }
+
+    Graphics gfx(dis->hDC);
+    gfx.SetSmoothingMode(SmoothingModeAntiAlias);
+    gfx.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+    GraphicsPath path;
+    AddRoundRect(path, dis->rcItem, (float)Sc(4));
+    SolidBrush fill(Color(255, r, g, b));
+    gfx.FillPath(&fill, &path);
+
+    wchar_t text[128] = {};
+    ::GetWindowTextW(dis->hwndItem, text, 127);
+
+    Font font(L"Segoe UI", (REAL)Sc(12), FontStyleRegular, UnitPixel);
+    StringFormat fmt;
+    fmt.SetAlignment(StringAlignmentCenter);
+    fmt.SetLineAlignment(StringAlignmentCenter);
+    SolidBrush fg(disabled ? Color(255, 0x8A, 0x8A, 0x8A) : Color(255, 255, 255, 255));
+    RectF box((REAL)dis->rcItem.left, (REAL)dis->rcItem.top,
+              (REAL)(dis->rcItem.right - dis->rcItem.left),
+              (REAL)(dis->rcItem.bottom - dis->rcItem.top));
+    gfx.DrawString(text, -1, &font, box, &fmt, &fg);
+}
+
 
 void SetStatus(const std::wstring& text) {
     if (g_hwnd) SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), text.c_str());
@@ -355,45 +487,61 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_hwnd = hwnd;
+            g_dpi = ::GetDpiForWindow(hwnd);
+            if (g_dpi == 0) g_dpi = 96;
+            MakeUiFont();
             HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
 
+            // 坐标写 96 DPI 逻辑值，Sc() 换算成物理像素；登记到 g_layout 供换 DPI 时重排
             auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y,
                           int w, int h, int id) {
-                HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
-                                         hwnd, (HMENU)(INT_PTR)id, inst, nullptr);
-                SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+                HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
+                                         Sc(x), Sc(y), Sc(w), Sc(h), hwnd, (HMENU)(INT_PTR)id,
+                                         inst, nullptr);
+                if (c) {
+                    SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+                    g_layout.push_back({c, x, y, w, h});
+                }
                 return c;
             };
 
-            mk(L"BUTTON", L"画面", BS_GROUPBOX, 12, 8, 536, 128, 0);
-            mk(L"STATIC", L"显示器", SS_LEFT, 28, 34, 64, 20, 0);
-            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 30, 430, 220, IDC_MONITOR);
-            mk(L"STATIC", L"摄像头", SS_LEFT, 28, 64, 64, 20, 0);
-            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 60, 430, 220, IDC_CAMERA);
-            mk(L"BUTTON", L"画中画（右下角）", BS_AUTOCHECKBOX, 96, 92, 200, 22, IDC_PIP);
+            // ---- 布局 ----
+            // 统一栅格：容器左边距 16、容器内左边距 36、标签列宽 64、控件列 x=108、行距 34。
+            // 控件高度比原来放大一档（编辑框 26、按钮 30），v6 主题下更好点。
+            const int kColX = 108;   // 控件列
+            const int kColW = 452;   // 控件宽
+            const int kLblX = 36;    // 标签列
+
+            mk(L"BUTTON", L"画面", BS_GROUPBOX, 16, 12, 568, 132, 0);
+            mk(L"STATIC", L"显示器", SS_LEFT, kLblX, 44, 64, 22, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kColX, 42, kColW, 200, IDC_MONITOR);
+            mk(L"STATIC", L"摄像头", SS_LEFT, kLblX, 78, 64, 22, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kColX, 76, kColW, 200, IDC_CAMERA);
+            mk(L"BUTTON", L"画中画（右下角）", BS_AUTOCHECKBOX, kColX, 108, 260, 24, IDC_PIP);
             CheckDlgButton(hwnd, IDC_PIP, g_cfg.video.pipEnabled ? BST_CHECKED : BST_UNCHECKED);
 
-            mk(L"BUTTON", L"声音（可同时勾选，两路会混音）", BS_GROUPBOX, 12, 140, 536, 96, 0);
-            mk(L"BUTTON", L"麦克风", BS_AUTOCHECKBOX, 28, 164, 70, 22, IDC_MIC_ENABLE);
-            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 104, 160, 422, 220, IDC_MIC);
-            mk(L"BUTTON", L"系统声音（电脑正在播放的音频）", BS_AUTOCHECKBOX, 28, 196, 460, 22,
+            mk(L"BUTTON", L"声音（可同时勾选，两路会混音）", BS_GROUPBOX, 16, 152, 568, 108, 0);
+            mk(L"BUTTON", L"麦克风", BS_AUTOCHECKBOX, kLblX, 180, 76, 24, IDC_MIC_ENABLE);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 116, 178, 444, 200, IDC_MIC);
+            mk(L"BUTTON", L"系统声音（电脑正在播放的音频）", BS_AUTOCHECKBOX, kLblX, 214, 500, 24,
                IDC_SYS_ENABLE);
 
-            mk(L"BUTTON", L"推流", BS_GROUPBOX, 12, 240, 536, 150, 0);
-            mk(L"STATIC", L"地址", SS_LEFT, 28, 266, 64, 20, 0);
-            mk(L"EDIT", U2W(g_cfg.stream.url).c_str(), ES_AUTOHSCROLL, 96, 262, 430, 22, IDC_URL);
-            mk(L"STATIC", L"密钥", SS_LEFT, 28, 296, 64, 20, 0);
-            mk(L"EDIT", U2W(g_cfg.stream.key).c_str(), ES_AUTOHSCROLL | ES_PASSWORD, 96, 292, 430,
-               22, IDC_KEY);
-            mk(L"STATIC", L"画质", SS_LEFT, 28, 326, 64, 20, 0);
-            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 96, 322, 430, 220, IDC_QUALITY);
-            mk(L"BUTTON", L"开始推流", BS_PUSHBUTTON, 96, 354, 110, 26, IDC_START);
-            mk(L"BUTTON", L"停止", BS_PUSHBUTTON, 216, 354, 80, 26, IDC_STOP);
+            mk(L"BUTTON", L"推流", BS_GROUPBOX, 16, 268, 568, 164, 0);
+            mk(L"STATIC", L"地址", SS_LEFT, kLblX, 298, 64, 22, 0);
+            mk(L"EDIT", U2W(g_cfg.stream.url).c_str(), ES_AUTOHSCROLL, kColX, 296, kColW, 26, IDC_URL);
+            mk(L"STATIC", L"密钥", SS_LEFT, kLblX, 332, 64, 22, 0);
+            mk(L"EDIT", U2W(g_cfg.stream.key).c_str(), ES_AUTOHSCROLL | ES_PASSWORD, kColX, 330,
+               kColW, 26, IDC_KEY);
+            mk(L"STATIC", L"画质", SS_LEFT, kLblX, 366, 64, 22, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kColX, 364, kColW, 200, IDC_QUALITY);
+            // 主操作用自绘强调色按钮（界面上唯一的视觉焦点），次操作保持原生样式
+            mk(L"BUTTON", L"开始推流", BS_OWNERDRAW, kColX, 396, 130, 30, IDC_START);
+            mk(L"BUTTON", L"停止", BS_PUSHBUTTON, 248, 396, 96, 30, IDC_STOP);
             EnableWindow(GetDlgItem(hwnd, IDC_STOP), FALSE);
 
-            mk(L"STATIC", L"正在枚举设备…", SS_LEFT | SS_SUNKEN, 12, 396, 412, 24, IDC_STATUS);
+            mk(L"STATIC", L"正在枚举设备…", SS_LEFT | SS_CENTERIMAGE, 16, 444, 462, 26, IDC_STATUS);
             HWND link = mk(L"STATIC", L"GitHub 仓库", SS_NOTIFY | SS_CENTERIMAGE,
-                         434, 398, 114, 20, IDC_GITHUB);
+                         486, 446, 106, 22, IDC_GITHUB);
             if (link && g_linkFont) SendMessageW(link, WM_SETFONT, (WPARAM)g_linkFont, TRUE);
             FillQuality();
             EnumerateAsync(hwnd);
@@ -480,14 +628,41 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RefreshStatus();
             return 0;
         }
-        case WM_CTLCOLORSTATIC: {
-            HWND child = (HWND)lp;
-            if (::GetDlgCtrlID(child) == IDC_GITHUB) {
-                ::SetTextColor((HDC)wp, RGB(0x0B, 0x5C, 0xD5));
-                ::SetBkMode((HDC)wp, TRANSPARENT);
-                return (LRESULT)::GetSysColorBrush(COLOR_BTNFACE);
+        case WM_ERASEBKGND: {
+            RECT rc{};
+            ::GetClientRect(hwnd, &rc);
+            ::FillRect((HDC)wp, &rc, ::GetSysColorBrush(COLOR_BTNFACE));
+            return 1;
+        }
+        case WM_DPICHANGED: {
+            // PerMonitorV2：拖到不同缩放的显示器时，按新 DPI 重排并采用系统建议的窗口尺寸
+            g_dpi = HIWORD(wp);
+            if (g_dpi == 0) g_dpi = 96;
+            MakeUiFont();
+            RelayoutAll();
+            if (const RECT* r = (const RECT*)lp) {
+                ::SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left,
+                               r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            SS_LOG_INFO("gui: DPI 变为 %u", (unsigned)g_dpi);
+            return 0;
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lp;
+            if (dis && dis->CtlID == IDC_START) {
+                DrawPrimaryButton(dis);
+                return TRUE;
             }
             break;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HWND child = (HWND)lp;
+            const bool isLink = (::GetDlgCtrlID(child) == IDC_GITHUB);
+            if (isLink) {
+                ::SetTextColor((HDC)wp, RGB(0x0B, 0x5C, 0xD5));
+                ::SetBkMode((HDC)wp, TRANSPARENT);
+            }
+            return (LRESULT)::GetSysColorBrush(COLOR_BTNFACE);
         }
         case WM_SETCURSOR: {
             if (LOWORD(lp) == HTCLIENT && ::GetDlgCtrlID((HWND)wp) == IDC_GITHUB) {
@@ -548,21 +723,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& autoKey) {
     ::OleInitialize(nullptr);
+    // GDI+ 只用于自绘主按钮的圆角抗锯齿（系统 DLL，无打包依赖）
+    ULONG_PTR gdiplusToken = 0;
+    {
+        Gdiplus::GdiplusStartupInput input;
+        if (Gdiplus::GdiplusStartup(&gdiplusToken, &input, nullptr) != Gdiplus::Ok) {
+            gdiplusToken = 0;
+        }
+    }
     Logger::Get().Init(ExeDir(), LogLevel::Info);
     SS_LOG_INFO("gui: 启动 " SS_VERSION_STRING);
     ConfigLoadResult loaded = LoadConfig(JoinPath(ExeDir(), L"config.ini"));
     g_cfg = loaded.cfg;
 
-    {
-        LOGFONTW lf{};
-        ::GetObjectW(::GetStockObject(DEFAULT_GUI_FONT), sizeof(lf), &lf);
-        lf.lfUnderline = TRUE;
-        g_linkFont = ::CreateFontIndirectW(&lf);
-    }
-
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
 
+    // 还没有窗口，先用主显示器 DPI 估算字体；WM_CREATE 里会按窗口实际 DPI 重建
+    g_dpi = ::GetDpiForSystem();
+    if (g_dpi == 0) g_dpi = 96;
+    MakeUiFont();
 
     // 应用图标：从 exe 资源取（16/24/32 是去掉文字的简化版，见 resources/app.rc）
     HICON appIcon = (HICON)::LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0,
@@ -576,19 +756,22 @@ int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& aut
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    // 背景刷留空：背景统一在 WM_ERASEBKGND 里自绘，避免与主题刷子冲突
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"SimpleStreamerWnd";
     wc.hIcon = appIcon ? appIcon : LoadIconW(nullptr, IDI_APPLICATION);
     wc.hIconSm = appIconSm ? appIconSm : nullptr;
     if (!RegisterClassExW(&wc)) return 1;
 
-    RECT rc{0, 0, 560, 432};
+    RECT rc{0, 0, Sc(600), Sc(480)};
     AdjustWindowRectEx(&rc, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"SimpleStreamer  " SS_VERSION_STRING,
                                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                                 CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
                                 rc.bottom - rc.top, nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
+
+    ApplyWin11Chrome(hwnd);
 
     if (appIcon) ::SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)appIcon);
     if (appIconSm) ::SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)appIconSm);
@@ -614,6 +797,7 @@ int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& aut
         g_cancel = true;
         g_worker.join();
     }
+    if (gdiplusToken) Gdiplus::GdiplusShutdown(gdiplusToken);
     OleUninitialize();
     return 0;
 }

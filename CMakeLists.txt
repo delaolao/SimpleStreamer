@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.25)
+cmake_minimum_required(VERSION 3.25)
 
 project(SimpleStreamer VERSION 0.5.1 LANGUAGES CXX C)
 
@@ -93,11 +93,15 @@ target_compile_options(SimpleStreamer PRIVATE
 target_link_options(SimpleStreamer PRIVATE
     /OPT:REF
     /OPT:ICF
+    # 合并自定义清单（comctl32 v6 + PerMonitorV2），与链器自动生成的那份合并而非重复嵌入
+    "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest"
 )
 
 target_link_libraries(SimpleStreamer PRIVATE
     d3d11
     dxgi
+    dwmapi
+    gdiplus
     mfplat
     mfreadwrite
     mfuuid
