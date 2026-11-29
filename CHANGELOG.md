@@ -1,5 +1,33 @@
 # 更新记录
 
+## 未发布 — RTMP 发布序列与 Twitch 兼容
+
+推流到 Twitch 时 `connect` 成功、`createStream` 成功，但 `publish` 永远等不到
+`NetStream.Publish.Start`，5 秒后报 E301。同机同参数用 ffmpeg 推同一地址同一密钥正常，
+MediaMTX（宽松服务器）也正常——问题出在**发布序列与响应解析**。
+
+- **补上 FMS 发布序列**：`Publish()` 现在先发 `releaseStream` → `FCPublish` 再
+  `createStream` → `publish`。方案 §4.7 一直这么写，但代码此前漏了前两步。
+  SRS / nginx-rtmp / MediaMTX / ffmpeg 会忽略它们（已回归验证），
+  Twitch 这类 FMS 系接入端依赖这两步完成发布登记。
+- **修 `createStream` 流 ID 解析**：标准 `_result` 有 4 个顶层值
+  （`_result`/事务号/`null`/流 ID），旧代码只解 3 个，第 3 个拿到的是 `null`，
+  **流 ID 从来没被解析到**，靠「失败则默认 1」侥幸工作。遇到分配非 1 的服务器时
+  `publish` 会发到错误的 message stream 上，表现同样是「永远收不到 Publish.Start」。
+  现在按事务号匹配并跳过命令对象取流 ID，日志里能看到 `createStream -> id=N`。
+- **命令事务号规范化**：`connect`=1、`releaseStream`=2、`FCPublish`=3、
+  `createStream`=4、`publish`=5，不再靠响应先后顺序猜。
+- **E301 不再一律甩锅密钥**：publish 超时后区分两种情况——
+  服务器明确拒绝（带 `onStatus` code/description）还是压根没回应；
+  后者会连同当前 streamId 一起写进日志。用户文案也从
+  「服务器拒绝推流 / 密钥不对」改为「服务器没有确认推流」，建议里补了
+  「都确认无误时把 app.log 最后几行发给技术支持」。
+- 新增日志：`已发送 releaseStream / FCPublish`、`发送 publish stream=… streamId=…`。
+
+> 顺带确认：`tools/rtmp_sniff.py` **不能**当作推流回归的目标服务器——
+> 它只在与客户端对答 `connect` 后就不再响应（原版脚本即可复现，与本次改动无关）。
+> 它仍是有效的抓包诊断工具。回归请用 MediaMTX 或 `ffmpeg -listen 1`。
+
 ## v0.5.2 — 界面观感与稳定性修复（2026-11-28）
 
 首个「观感可用」的版本：界面从典型 Win32 工程化外观拉到 Win11 原生风格，

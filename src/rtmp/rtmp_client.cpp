@@ -1,4 +1,4 @@
-﻿// RTMP 发布客户端：握手 + AMF0 + Chunk 流 + connect/createStream/publish + 保活
+// RTMP 发布客户端：握手 + AMF0 + Chunk 流 + connect/createStream/publish + 保活
 #include "ss/istreamer.h"
 #include "ss/log.h"
 #include "ss/url.h"
@@ -19,6 +19,14 @@ namespace {
 
 constexpr u32 kOutChunkSize = 4096;
 constexpr u32 kWindowAckSize = 2500000;
+
+// AMF0 命令事务号。每个命令必须用不同的事务号，否则无法把 _result 对应回是哪条命令
+// （历史上 connect 与 createStream 都写死 1，靠响应先后顺序蒙对）。
+constexpr double kTxConnect = 1;
+constexpr double kTxReleaseStream = 2;
+constexpr double kTxFcPublish = 3;
+constexpr double kTxCreateStream = 4;
+constexpr double kTxPublish = 5;
 
 // ---------------- Socket ----------------
 class TcpTransport {
@@ -381,6 +389,14 @@ public:
         if (m_state != StreamState::Connecting) return E_FAIL;
         m_streamName = streamName.empty() ? m_target.streamName : streamName;
 
+        // FMS 发布序列的前两步（方案 §4.7 一直这么写，但代码此前漏实现）：
+        // SRS / nginx-rtmp / MediaMTX 会忽略它们，Twitch 这类 FMS 系接入端要求先登记，
+        // 缺了会出现「connect 成功、createStream 成功，但 publish 永远等不到 Publish.Start」。
+        // 这两条按规范不回 _result，发完不等，直接进入 createStream。
+        if (!SendFmsPrePublish()) {
+            m_state = StreamState::Failed;
+            return E_FAIL;
+        }
         if (!CreateStream()) {
             m_state = StreamState::Failed;
             return E_FAIL;
@@ -631,14 +647,22 @@ private:
         if (name.kind != AmfValue::String) return;
 
         if (name.str == "_result") {
-            AmfValue tx, args;
+            AmfValue tx, arg;
             if (!Amf0Decode(payload.data(), payload.size(), off, tx, 0)) return;
-            if (off < payload.size() && Amf0Decode(payload.data(), payload.size(), off, args, 0)) {
-                if (args.kind == AmfValue::Number) {
-                    m_streamId = (u32)args.num;
+            // createStream 的标准响应有 4 个顶层值：_result / txn / null(命令对象) / streamId。
+            // 以前只解 3 个，第 3 个拿到的是 null，流 ID 永远读不到，只能靠下面那句
+            // "失败则默认 1" 侥幸工作——遇到分配非 1 的服务器，publish 就会发到错误的流上，
+            // 表现为「connect 成功但永远收不到 Publish.Start」。
+            if (tx.kind != AmfValue::Number || (int)tx.num != (int)kTxCreateStream) return;
+            for (int i = 0; i < 4 && off < payload.size(); ++i) {
+                if (!Amf0Decode(payload.data(), payload.size(), off, arg, 0)) break;
+                if (arg.kind == AmfValue::Number) {
+                    m_streamId = (u32)arg.num;
                     SS_LOG_INFO("rtmp: createStream -> id=%u", m_streamId);
+                    return;
                 }
             }
+            SS_LOG_WARN("rtmp: createStream 的 _result 里没找到 stream id，按 1 处理");
             return;
         }
         if (name.str == "onStatus") {
@@ -649,6 +673,9 @@ private:
             const std::string code = info.GetString("code");
             const std::string desc = info.GetString("description");
             SS_LOG_INFO("rtmp: onStatus code=%s desc=%s", code.c_str(), desc.c_str());
+            // 记住最后一条 onStatus：publish 超时时用它区分「服务器明确拒绝」和「压根没回应」
+            m_lastStatusCode = code;
+            m_lastStatusDesc = desc;
             if (code == "NetStream.Publish.Start") {
                 m_published = true;
             } else if (code == "NetStream.Publish.BadName" || code == "NetStream.Publish.Failed" ||
@@ -667,7 +694,7 @@ private:
     bool SendConnect(u32 timeoutMs) {
         std::vector<u8> v;
         AmfPutString(v, "connect");
-        AmfPutNumber(v, 1);
+        AmfPutNumber(v, kTxConnect);
         AmfPutObjectBegin(v);
         AmfPutKey(v, "app");
         AmfPutString(v, m_app);
@@ -715,10 +742,27 @@ private:
         return false;
     }
 
+    // releaseStream / FCPublish：Flash Media Encoder 发布序列的前两步。
+    // 这两条不回 _result，所以只发不等；chunk stream 3、message stream 0，与 connect 一致。
+    bool SendFmsPrePublish() {
+        auto send = [&](const char* cmd, double tx) {
+            std::vector<u8> v;
+            AmfPutString(v, cmd);
+            AmfPutNumber(v, tx);
+            AmfPutNull(v);
+            AmfPutString(v, m_streamName);
+            return SendMessage(3, 20, 0, 0, v.data(), v.size());
+        };
+        if (!send("releaseStream", kTxReleaseStream)) return false;
+        if (!send("FCPublish", kTxFcPublish)) return false;
+        SS_LOG_INFO("rtmp: 已发送 releaseStream / FCPublish（FMS 发布序列）");
+        return true;
+    }
+
     bool CreateStream() {
         std::vector<u8> v;
         AmfPutString(v, "createStream");
-        AmfPutNumber(v, 4);
+        AmfPutNumber(v, kTxCreateStream);
         AmfPutNull(v);
         if (!SendMessage(3, 20, 0, 0, v.data(), v.size())) return false;
         const u64 deadline = GetTickCount64() + 5000;
@@ -736,10 +780,12 @@ private:
     bool DoPublish() {
         std::vector<u8> v;
         AmfPutString(v, "publish");
-        AmfPutNumber(v, 5);
+        AmfPutNumber(v, kTxPublish);
         AmfPutNull(v);
         AmfPutString(v, m_streamName);
         AmfPutString(v, "live");
+        SS_LOG_INFO("rtmp: 发送 publish stream=%s streamId=%u", m_streamName.c_str(),
+                    m_streamId);
         if (!SendMessage(8, 20, m_streamId, 0, v.data(), v.size())) return false;
 
         m_state = StreamState::Publishing;
@@ -754,7 +800,20 @@ private:
             if (m_state == StreamState::Failed) return false;
         }
         if (!m_published) {
-            Report(ErrCode::E301, L"5 秒内未收到 NetStream.Publish.Start（密钥或鉴权问题）");
+            // 区分两种失败：服务器明确拒绝（有 onStatus）还是压根没回应。
+            // 后者常见于 FMS 系接入端（需要 releaseStream/FCPublish 的登记）
+            // 或 publish 发到了错误的 message stream id。
+            std::wstring detail;
+            if (!m_lastStatusCode.empty()) {
+                detail = L"服务器拒绝了发布：" + U2W(m_lastStatusCode) + L" " +
+                         U2W(m_lastStatusDesc);
+            } else {
+                detail = L"服务器未回应 publish（等了 5 秒无 onStatus）；"
+                         L"若地址与密钥无误，可能是服务器要求 FMS 发布序列，"
+                         L"或 createStream 未返回有效流 ID（当前 streamId=" +
+                         std::to_wstring(m_streamId) + L"）";
+            }
+            Report(ErrCode::E301, detail);
             m_state = StreamState::Failed;
             return false;
         }
@@ -771,6 +830,7 @@ private:
     u32 m_outChunkSize = 128;   // 我 → 对端：只由我们自己的 SetChunkSize 决定
     u32 m_peerWindow = 0;
     u32 m_streamId = 0;
+    std::string m_lastStatusCode, m_lastStatusDesc;   // 供 publish 失败时给出准确原因
     bool m_published = false;
     bool m_wsa = false;
     bool m_chunkPending = false;

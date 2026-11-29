@@ -1,4 +1,4 @@
-﻿#include <winsock2.h>  // 必须先于 windows.h（error.h 会带入），否则 winsock.h 冲突
+#include <winsock2.h>  // 必须先于 windows.h（error.h 会带入），否则 winsock.h 冲突
 #include "ss/error.h"
 
 #include <cstring>
@@ -55,7 +55,7 @@ const wchar_t* ErrText(ErrCode c) {
         case ErrCode::E200: return L"视频编码器不可用";
         case ErrCode::E201: return L"音频编码器不可用";
         case ErrCode::E300: return L"无法连接推流服务器";
-        case ErrCode::E301: return L"推流被拒绝，请检查密钥";
+        case ErrCode::E301: return L"服务器未确认推流";
         case ErrCode::E302: return L"推流已中断，请重新开始";
         case ErrCode::E303: return L"安全连接失败";
         case ErrCode::E400: return L"配置读取失败，已使用默认值";
@@ -123,10 +123,12 @@ ErrMessage ErrMessageOf(ErrCode c) {
                     L"如果是单位网络，可能需要请网管放行 1935 端口。"};
 
         case ErrCode::E301:
-            return {L"服务器拒绝推流",
-                    L"已经连上服务器，但推流密钥不对，或者这一路流已经有人在推。",
-                    L"请核对密钥（注意不要把首尾空格复制进去）；确认没有第二个程序或另一台电脑"
-                    L"在推同一个流。"};
+            return {L"服务器没有确认推流",
+                    L"已经连上服务器，但服务器没有确认开始推流。常见原因是密钥不对、"
+                    L"这一路流已经有人在推，或者服务器对发布流程有更严格的要求。",
+                    L"请核对密钥（注意不要把首尾空格复制进去）；确认没有第二个程序或另一台"
+                    L"电脑在推同一个流。地址和密钥都确认无误仍失败时，把 app.log 最后几行"
+                    L"发给技术支持。"};
 
         case ErrCode::E302:
             return {L"推流中断了",

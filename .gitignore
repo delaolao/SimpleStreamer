@@ -16,3 +16,7 @@ config.ini
 *.user
 *.suo
 .vscode/
+
+# 测试用的 MediaMTX 在仓库目录自签的 TLS 证书（含私钥，禁止入库）
+auto.crt
+auto.key
