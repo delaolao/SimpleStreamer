@@ -1,6 +1,8 @@
 # 更新记录
 
-## 未发布 — RTMP 发布序列与 Twitch 兼容
+## v0.5.3 — RTMP 发布序列与 Twitch 兼容（2026-11-29）
+
+**实测已能推流到 Twitch**（浏览器端确认画面正常）。体积 581 KB，仍零第三方依赖。
 
 推流到 Twitch 时 `connect` 成功、`createStream` 成功，但 `publish` 永远等不到
 `NetStream.Publish.Start`，5 秒后报 E301。同机同参数用 ffmpeg 推同一地址同一密钥正常，
