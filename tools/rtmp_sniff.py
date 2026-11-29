@@ -49,12 +49,26 @@ def amf_bool(v):
 
 
 # ---------- 发送 ----------
+OUT_CHUNK = 4096   # 我们（服务端）声明并使用的块大小
+
+
 def send_msg(conn, csid, mtype, msid, payload, ts=0):
-    """fmt0 单块发送（假定 payload < 4096）"""
+    """按 RTMP 分块规则发送：首块带 fmt0 头，超出块大小的部分用 fmt3 续块。
+    早期版本这里直接把整条消息当一块发出去，消息超过 128 字节就会让严格解析的
+    客户端错位（connect 的 _result 约 130 字节，正好踩线）。"""
     hdr = struct.pack(">B", csid & 0x3F)
     hdr += struct.pack(">I", ts)[1:] + struct.pack(">I", len(payload))[1:]
     hdr += struct.pack(">B", mtype) + struct.pack("<I", msid)
-    conn.sendall(hdr + payload)
+
+    out = bytearray(hdr)
+    off = 0
+    while off < len(payload):
+        n = min(OUT_CHUNK, len(payload) - off)
+        out += payload[off:off + n]
+        off += n
+        if off < len(payload):
+            out.append(0xC0 | (csid & 0x3F))   # fmt3 续块头
+    conn.sendall(bytes(out))
 
 
 def main():
@@ -72,6 +86,9 @@ def main():
     print(f"[sniff] C0={c0c1[0]} C1 前16字节={c0c1[1:17].hex()}", flush=True)
     conn.sendall(b"\x03" + b"\x00" * 1536 + c0c1[1:])
     read_exact(conn, 1536)
+
+    # 向客户端声明我们的块大小（否则默认 128，稍长的命令消息就得拆续块）
+    send_msg(conn, 2, 1, 0, struct.pack(">I", OUT_CHUNK))
 
     # 分块重组状态
     streams = {}      # csid -> [in_progress_payload, total_len, ts, type, msid, remaining]
@@ -146,6 +163,10 @@ def main():
                     body += amf_obj([("level", amf_str("status")),
                                      ("code", amf_str("NetConnection.Connect.Success")),
                                      ("description", amf_str("ok"))])
+                    send_msg(conn, 3, 20, 0, body)
+                elif name in ("releaseStream", "FCPublish", "FCUnpublish", "deleteStream"):
+                    # FMS 发布序列里的前置命令：回一个 _result 即可（不校验内容）
+                    body = amf_str("_result") + amf_num(2) + amf_null() + amf_null()
                     send_msg(conn, 3, 20, 0, body)
                 elif name == "createStream":
                     body = amf_str("_result") + amf_num(2) + amf_null() + amf_num(1)
