@@ -1,6 +1,10 @@
 ﻿#include "ss/isource.h"
 #include "ss/log.h"
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
 #include <mmdeviceapi.h>
 #include <propsys.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -35,6 +39,18 @@ int16_t ToS16(float v) {
 }
 
 class WasapiAudioSource final : public IAudioSource {
+    friend struct ReaderGuard;
+
+    struct ReaderGuard {
+        explicit ReaderGuard(WasapiAudioSource* s) : self(s) {}
+        ~ReaderGuard() {
+            std::lock_guard<std::mutex> lk(self->m_stateMu);
+            if (--self->m_readers == 0) self->m_stateCv.notify_all();
+        }
+        WasapiAudioSource* self;
+    };
+
+public:
 public:
     ~WasapiAudioSource() override { Stop(); }
 
@@ -164,6 +180,18 @@ public:
     }
 
     void Stop() override {
+        // 关键：Read() 可能正阻塞在 WaitForSingleObject(m_event) 上。
+        // 直接 CloseHandle + Reset(m_cap) 会让它等在已关闭（甚至被复用的）句柄上，
+        // 随后解引用空指针 —— 实测表现为崩溃 0xC0000005。
+        // 正确做法：置停止标志 → 唤醒等待 → 等所有 Read 退出 → 再释放。
+        {
+            std::unique_lock<std::mutex> lk(m_stateMu);
+            if (m_stopping) return;
+            m_stopping = true;
+            if (m_readers > 0 && m_event) ::SetEvent(m_event);
+            m_stateCv.wait_for(lk, std::chrono::milliseconds(500),
+                               [this] { return m_readers == 0; });
+        }
         if (m_client) {
             m_client->Stop();
             m_client.Reset();
@@ -181,7 +209,13 @@ public:
     }
 
     int Read(i16* dst, int frames, u32 timeoutMs) override {
-        if (!m_cap || !dst || frames <= 0) return 0;
+        if (!dst || frames <= 0) return 0;
+        {
+            std::lock_guard<std::mutex> lk(m_stateMu);
+            if (m_stopping || !m_cap) return 0;
+            ++m_readers;
+        }
+        ReaderGuard guard(this);   // 离开作用域时退出登记
         int produced = 0;
 
         // 先吐出上次残留
@@ -196,6 +230,7 @@ public:
         ::WaitForSingleObject(m_event, timeoutMs);
 
         for (;;) {
+            if (m_stopping) break;
             UINT32 packet = 0;
             if (FAILED(m_cap->GetNextPacketSize(&packet)) || packet == 0) break;
             BYTE* data = nullptr;
@@ -271,6 +306,12 @@ private:
 
     ComPtr<IMMDeviceEnumerator> m_enum;
     ComPtr<IAudioClient> m_client;
+
+    // Read/Stop 之间的生命周期保护：Stop 必须等所有 Read 退出后才能释放设备
+    std::mutex m_stateMu;
+    std::condition_variable m_stateCv;
+    int m_readers = 0;
+    bool m_stopping = false;
     ComPtr<IAudioCaptureClient> m_cap;
     WAVEFORMATEX* m_mix = nullptr;
     HANDLE m_event = nullptr;

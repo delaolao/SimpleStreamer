@@ -1,4 +1,4 @@
-#include "ss/audio_mic_slot.h"
+﻿#include "ss/audio_mic_slot.h"
 
 #include "ss/log.h"
 
@@ -69,8 +69,10 @@ public:
             src = m_active;
         }
 
+
         if (src) {
             const int n = src->Read(dst, frames, timeoutMs);
+
             if (n > 0) {
                 if (n == frames) return n;
                 // 读到的比要求的少：补齐静音，保证给下游的永远是整数帧
@@ -110,6 +112,7 @@ private:
     }
 
     void ControlLoop() {
+        // 注意：m_quit 只在本线程外被 Stop() 置位，OpenDevice 里也会检查它
         bool applied = false;   // 已应用的目标状态
         for (;;) {
             bool want = false;
@@ -159,6 +162,13 @@ private:
         }
         {
             std::lock_guard<std::mutex> lk(m_srcMu);
+            if (m_quit || !m_want) {
+                // 打开期间被要求关闭/正在退出：不要把它挂上去，直接收掉，
+                // 否则设备的回调会打到已经析构的对象上（实测崩溃）。
+                src->Stop();
+                m_state = Off;
+                return;
+            }
             m_active = std::shared_ptr<IAudioSource>(src.release());
         }
         m_state = On;
