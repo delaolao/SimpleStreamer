@@ -347,8 +347,16 @@ int RunSmoke(const SmokeOptions& opt) {
                 audio = std::move(sys);
             }
             if (audio && needPump) audio->Start(L"");
-            if (!audio) SS_LOG_WARN("smoke: 没有可用的声音源，将推送纯视频");
         }
+        // 兜底：一条静音轨。很多服务端（如 Owncast 默认配置）转码时强制映射音频轨，
+        // 纯视频会让它们的 ffmpeg 报 "Unable to map stream at a:0" 直接失败，
+        // 进而把推流者踢掉——客户端只看到 E302「推流中断」，很难查。
+        if (!audio && !opt.allowNoAudioTrack) {
+            audio = CreateSilentAudioSource();
+            if (audio) audio->Start(L"");
+            SS_LOG_WARN("smoke: 没有可用的声音源，改用静音音轨（避免服务端转码失败）");
+        }
+        if (!audio) SS_LOG_WARN("smoke: 按要求不发送音轨（--no-audio，仅诊断用）");
         // ---- 合成器 ----
         comp = CreateD3DCompositor();
         hr = comp->Init(dev.Get(), ctx.Get(), (u32)opt.width, (u32)opt.height, opt.pip);

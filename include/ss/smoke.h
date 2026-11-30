@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // 采集→合成→编码→输出的运行器。
 // CLI（--smoke）与 GUI 共用同一条管线：GUI 传 cancel 指针与状态回调即可。
 #include "ss/common.h"
@@ -41,6 +41,7 @@ struct SmokeOptions {
     bool useMic = true;        // 麦克风开关
     bool useSystemAudio = false;  // 系统声音（回环）开关，可与麦克风同时开启
     std::wstring micId;        // 空 = 默认麦克风
+    bool allowNoAudioTrack = false;   // true = 允许完全无音轨（--no-audio，仅诊断用）
     int videoKbps = 1200;
     int audioKbps = 128;
 

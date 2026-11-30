@@ -1,5 +1,34 @@
 # 更新记录
 
+## 未发布 — 静音音轨兜底（2026-11-30）
+
+**现象**：麦克风不可用时客户端推纯视频流，Owncast 的转码器立刻失败，5 秒后推流者被断开，
+客户端只看到 `E302 推流中断`，看起来像网络问题。
+
+**根因**（服务端 ffmpeg 日志）：
+
+```
+[hls @ ...] Unable to map stream at a:0
+[out#0/hls @ ...] Could not write header (incorrect codec parameters ?): Invalid argument
+```
+
+Owncast 的转码命令里有 `-map a:0`，纯视频流没有音频轨，ffmpeg 直接放弃，于是断开推流者。
+
+**修复**：没有可用麦克风/系统声音时，自动补一条**静音音轨**（48kHz/立体声，按实时节奏生成）。
+服务器端看到的就是正常的音视频流。`--no-audio` 仍然可以显式关闭音轨（仅诊断用，会让这类服务器失败）。
+
+**验证**：对本机 Owncast 测试服务器，`--no-mic` 强制走静音兜底，推 20 秒——
+599 视频帧 + 965 音频帧、0 丢弃、服务器 `online=True`、HLS 为 `1280x720`、
+start.log 里连接与断开都正常、无任何 ffmpeg 报错。
+
+### 顺带修复
+
+- `tools/rtmp_sniff.py` 之前把整条消息当一块发送：`connect` 的 `_result` 约 130 字节，
+  超过 RTMP 默认块大小 128，严格解析的客户端会错位（表现为「connect 未收到 _result」）。
+  现在按块大小正确分块、握手后声明 `SetChunkSize=4096`，并补齐 `releaseStream`/`FCPublish`
+  等命令的应答——它重新可以作为推流回归的目标服务器。
+
+
 ## v0.5.3 — RTMP 发布序列与 Twitch 兼容（2026-11-29）
 
 **实测已能推流到 Twitch**（浏览器端确认画面正常）。体积 581 KB，仍零第三方依赖。

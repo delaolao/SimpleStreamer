@@ -151,6 +151,7 @@ int RunSmokeCli(const std::vector<std::wstring>& argv, int first) {
         } else if (a == L"--no-audio") {
             opt.useMic = false;
             opt.useSystemAudio = false;
+            opt.allowNoAudioTrack = true;   // 仅诊断用：完全不带音轨
         } else if (a == L"--monitor") {
             std::wstring v;
             if (!next(v)) return 3;

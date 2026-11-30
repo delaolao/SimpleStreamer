@@ -62,5 +62,7 @@ std::unique_ptr<IAudioSource>   CreateWasapiAudioSource();
 // 两路混音；子源必须已 Start()。任一可为 nullptr
 std::unique_ptr<IAudioSource>   CreateMixedAudioSource(std::unique_ptr<IAudioSource> a,
                                                         std::unique_ptr<IAudioSource> b);
+// 静音音轨：无可用采集设备时的兜底（很多服务端强制要求音频轨）
+std::unique_ptr<IAudioSource>   CreateSilentAudioSource();
 
 }  // namespace ss

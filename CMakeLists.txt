@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.25)
+﻿cmake_minimum_required(VERSION 3.25)
 
 project(SimpleStreamer VERSION 0.5.3 LANGUAGES CXX C)
 
@@ -55,6 +55,7 @@ add_executable(SimpleStreamer WIN32
     src/capture/camera_mf.cpp
     src/capture/audio_wasapi.cpp
     src/capture/audio_mix.cpp
+    src/capture/audio_silence.cpp
     src/media/compositor_d3d11.cpp
     src/media/cfr_pacer.cpp
     src/mux/amf0.cpp
