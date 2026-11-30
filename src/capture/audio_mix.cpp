@@ -2,6 +2,8 @@
 // 约定：传入的子源必须已经 Start() 过（设备已打开），本类只负责泵数据与混音。
 #include "ss/isource.h"
 #include "ss/log.h"
+#include <chrono>
+#include <thread>
 
 #include <avrt.h>
 #pragma comment(lib, "avrt.lib")
@@ -40,26 +42,31 @@ public:
     }
 
     // 取 frames 帧；不足则等到 timeoutMs，仍不足补静音
-    void Take(i16* dst, int frames, u32 timeoutMs) {
+public:
+    u64 Padded() const { return m_padded.load(); }
+
+    // 只取"当前已有"的部分，不等待、不补零，返回实际取到的帧数
+    int TakeAvailable(i16* dst, int frames) {
         const size_t need = (size_t)frames * 2;
-        std::unique_lock<std::mutex> lk(m_mu);
-        if (m_ring.size() < need) {
-            m_cv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                          [&] { return m_ring.size() >= need || !m_run; });
-        }
+        std::lock_guard<std::mutex> lk(m_mu);
         const size_t have = std::min(need, m_ring.size());
-        std::copy(m_ring.begin(), m_ring.begin() + (long)have, dst);
-        m_ring.erase(m_ring.begin(), m_ring.begin() + (long)have);
-        if (have < need) std::fill(dst + have, dst + need, (i16)0);
+        if (have) {
+            std::copy(m_ring.begin(), m_ring.begin() + (long)have, dst);
+            m_ring.erase(m_ring.begin(), m_ring.begin() + (long)have);
+        }
+        return (int)(have / 2);
     }
 
+
 private:
+    std::atomic<u64> m_padded{0};   // Take 被迫补零的次数（诊断）
+
     static constexpr size_t kCap = 48000 * 2 * 2;   // 2 秒
 
     void Loop() {
         // 音频线程进入 MMCSS 的 Audio 类别，降低高负载下的调度抖动
         DWORD taskIdx = 0;
-        HANDLE mm = ::AvSetMmThreadCharacteristicsW(L"Audio", &taskIdx);
+        HANDLE mm = nullptr; (void)taskIdx;   // 试验：暂时禁用 MMCSS
         std::vector<i16> tmp(1024 * 2);
         while (m_run.load(std::memory_order_relaxed)) {
             const int n = m_src->Read(tmp.data(), 1024, 100);
@@ -113,37 +120,54 @@ public:
         m_b.Stop();
     }
 
+    // 墙钟节奏：输出恒定为 48 kHz，不依赖任何一路是否在供数。
+    // 之前用阻塞式 Take：系统声音空闲（WASAPI 不发包）时会卡满 100ms 超时，
+    // 实测整条音频只以 0.22× 速度产出，听感就是断断续续。
+    void PaceTo(int frames) {
+        const i64 block100 = (i64)frames * 10000000LL / 48000;
+        for (;;) {
+            const i64 now = QpcNow100ns();
+            const i64 wait100 = m_next100 - now;
+            if (wait100 <= 0) break;
+            const i64 us = std::min<i64>(wait100 / 10, 2000);
+            std::this_thread::sleep_for(std::chrono::microseconds(us > 0 ? us : 1));
+        }
+        m_next100 += block100;
+        const i64 now = QpcNow100ns();
+        if (m_next100 < now - 10000000LL) m_next100 = now;
+    }
+
     int Read(i16* dst, int frames, u32 timeoutMs) override {
         if (frames <= 0) return 0;
-        if (m_a.Valid() && m_b.Valid()) {
-            if (m_scratch.size() < (size_t)frames * 2) m_scratch.resize((size_t)frames * 2);
-            m_a.Take(dst, frames, timeoutMs);
-            m_b.Take(m_scratch.data(), frames, timeoutMs);
-            const size_t n = (size_t)frames * 2;
-            for (size_t i = 0; i < n; ++i) {
-                const int v = (int)dst[i] + (int)m_scratch[i];
-                // 软限幅：26000（≈ -2 dBFS）以下完全线性，超过后按 1/4 斜率收口。
-                // 直接硬钳位在麦克风音量大 + 系统声音同时播放时会出爆音。
-                int o = v;
-                const int kKnee = 26000;
-                if (v > kKnee) o = kKnee + (v - kKnee) / 4;
-                else if (v < -kKnee) o = -kKnee + (v + kKnee) / 4;
-                dst[i] = (i16)(o > 32767 ? 32767 : (o < -32768 ? -32768 : o));
-            }
-            return frames;
+        if (!m_a.Valid() && !m_b.Valid()) return 0;
+        (void)timeoutMs;
+        const size_t n = (size_t)frames * 2;
+        if (m_scratch.size() < n) m_scratch.resize(n);
+
+        PaceTo(frames);   // 先按实时节奏等到本帧该出的时刻
+
+        std::fill(dst, dst + n, (i16)0);
+        std::fill(m_scratch.begin(), m_scratch.begin() + (long)n, (i16)0);
+        if (m_a.Valid()) m_a.TakeAvailable(dst, frames);
+        if (m_b.Valid()) m_b.TakeAvailable(m_scratch.data(), frames);
+
+        for (size_t i = 0; i < n; ++i) {
+            const int v = (int)dst[i] + (int)m_scratch[i];
+            // 软限幅：26000（≈ -2 dBFS）以下完全线性，超过后按 1/4 斜率收口。
+            // 直接硬钳位在麦克风音量大 + 系统声音同时播放时会出爆音。
+            int o = v;
+            const int kKnee = 26000;
+            if (v > kKnee) o = kKnee + (v - kKnee) / 4;
+            else if (v < -kKnee) o = -kKnee + (v + kKnee) / 4;
+            dst[i] = (i16)(o > 32767 ? 32767 : (o < -32768 ? -32768 : o));
         }
-        if (m_a.Valid()) {
-            m_a.Take(dst, frames, timeoutMs);
-            return frames;
-        }
-        if (m_b.Valid()) {
-            m_b.Take(dst, frames, timeoutMs);
-            return frames;
-        }
-        return 0;
+        return frames;
     }
 
     void GetStats(std::wstring& formatDesc, u64& dropped) override {
+
+
+
         formatDesc = (m_a.Valid() && m_b.Valid()) ? L"mic + loopback 混音"
                     : m_a.Valid()                  ? L"mic"
                     : m_b.Valid()                  ? L"loopback"
@@ -152,6 +176,7 @@ public:
     }
 
 private:
+    i64 m_next100 = 0;   // 墙钟节奏（100ns），保证 48k/s 恒定输出
     Child m_a;
     Child m_b;
     std::vector<i16> m_scratch;

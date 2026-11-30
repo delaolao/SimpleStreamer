@@ -816,6 +816,11 @@ int RunSmoke(const SmokeOptions& opt) {
                 }
             }
         }
+        if (audio) {
+            std::wstring fd; u64 dropped = 0;
+            audio->GetStats(fd, dropped);
+            SS_LOG_INFO("smoke: 混音诊断 %s", W2U(fd).c_str());
+        }
         SS_LOG_INFO("smoke: audio frames=%llu peak=%.1f dBFS",
                     (unsigned long long)audioFrames.load(),
                     peak > 0 ? 20.0 * std::log10(peak) : -999.0);

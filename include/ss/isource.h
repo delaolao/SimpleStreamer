@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // 采集接口（§4.1–4.3）。实现可替换，语义不得变更。
 #include "ss/common.h"
 #include "ss/error.h"
@@ -28,6 +28,8 @@ public:
     virtual u64     FrameCount() const = 0;
     // 因资源"在用"而丢掉的帧数（诊断用，默认 0）
     virtual u64     SkippedFrames() const { return 0; }
+    // 混音器诊断：两路子源"喂不上数据"的次数
+    virtual std::wstring MixDiag() const { return L""; }
 };
 
 class IDesktopSource : public IVideoSource {

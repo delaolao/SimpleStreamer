@@ -1,4 +1,4 @@
-﻿#include "ss/isource.h"
+#include "ss/isource.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
 
@@ -198,7 +198,23 @@ public:
 
     void Stop() override {
         m_run = false;
-        if (m_thread.joinable()) m_thread.join();
+        // 关键：worker 可能正阻塞在 ReadSample 上（摄像头被占用/设备异常时会一直不返回）。
+        // 先 Flush 打断它，再有界等待；等不到就 detach —— 宁可泄漏一个线程，
+        // 也不能让老师点"停止"之后进程卡死退不出去。
+        if (m_reader) m_reader->Flush(kFirstVideo);
+        if (m_thread.joinable()) {
+            bool done = false;
+            for (int i = 0; i < 30 && !done; ++i) {   // 最多 3 秒
+                done = m_loopDone.load(std::memory_order_acquire);
+                if (!done) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            if (done) {
+                m_thread.join();
+            } else {
+                SS_LOG_ERROR("camera: 采集线程 3 秒未退出，放弃 join（避免卡死退出）");
+                m_thread.detach();
+            }
+        }
         if (m_reader) m_reader.Reset();
         {
             std::lock_guard<std::mutex> lk(m_mu);
@@ -317,6 +333,7 @@ private:
             std::lock_guard<std::mutex> lk(m_mu);
             m_pending = RawFrame();   // 由上层按 E104「画面已冻结」降级
         }
+        m_loopDone.store(true, std::memory_order_release);   // 通知 Stop() 可以安全 join
     }
 
     ComPtr<ID3D11Device> m_device;
@@ -328,6 +345,7 @@ private:
     bool m_texUsed[kTexCount] = {false, false, false};
     int m_lastSlot = -1;   // 最近一次交给合成器的纹理下标
     std::atomic<u64> m_skipped{0};   // 因三张纹理都在用而丢掉的帧数
+    std::atomic<bool> m_loopDone{false};   // 采集线程已退出（Stop 的有界等待用）
     std::thread m_thread;
     std::atomic<bool> m_run{false};
     std::atomic<u64> m_frames{0};
