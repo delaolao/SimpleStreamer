@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/gui.h"
 
 #include "ss/config.h"
@@ -75,6 +75,7 @@ RunState g_state = RunState::Idle;
 bool g_errorShown = false;
 std::wstring g_errorStatus;
 std::atomic<int> g_micOn{0};   // 0 = 闭麦，1 = 开麦（推流中可切换）
+std::vector<HWND> g_groupBoxes;   // 三个分组框，创建后压到最底层
 int g_micState = 0;
 // 运行轮次：StopStream 是 detach 收尾，旧线程的 WM_APP_DONE 可能晚于新一轮启动才到达，
 // 靠这个序号丢弃过期消息，否则会把界面 join 到新一轮的线程上（界面假死）。
@@ -175,7 +176,14 @@ void DrawPrimaryButton(const DRAWITEMSTRUCT* dis) {
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
 
-    const COLORREF ac = AccentColor();
+    // 主按钮墨绿（视觉焦点）；麦克风按钮按状态着色：开麦=蓝，闭麦=红（提醒"正在收音"）
+    COLORREF ac = AccentColor();
+    const int ctl = ::GetDlgCtrlID(dis->hwndItem);
+    if (ctl == IDC_START) {
+        ac = RGB(0x1F, 0x5F, 0x3F);            // 墨绿
+    } else if (ctl == IDC_MIC_TOGGLE) {
+        ac = g_micOn.load() ? RGB(0xB3, 0x26, 0x1E) : RGB(0x2B, 0x57, 0x97);
+    }
     BYTE r = GetRValue(ac), g = GetGValue(ac), b = GetBValue(ac);
     if (disabled) {
         r = g = b = 0xC8;   // 禁用态：中性灰
@@ -239,7 +247,8 @@ void EnableInputs(bool on) {
     }
     EnableWindow(GetDlgItem(g_hwnd, IDC_STOP), !on);
     // 开麦/闭麦按钮在推流中始终可用（这正是它的用途）
-    EnableWindow(GetDlgItem(g_hwnd, IDC_MIC_TOGGLE), TRUE);
+    // 推流中才可切麦克风（未推流时没有意义）
+    EnableWindow(GetDlgItem(g_hwnd, IDC_MIC_TOGGLE), !on);
 }
 
 // 控件可用性的唯一数据源：一律由 RunState 推导。
@@ -437,6 +446,7 @@ void StartStream(HWND hwnd) {
     opt.micOn = &g_micOn;
     opt.micOnAtStart = IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED;
     g_micOn = opt.micOnAtStart ? 1 : 0;
+    SetWindowTextW(GetDlgItem(hwnd, IDC_MIC_TOGGLE), g_micOn.load() ? L"闭麦" : L"开麦");
     // 只要有麦克风设备就建槽（推流中可随时开麦）；复选框只决定"开播时是否已经开着"
     opt.useMic = false;
     if (!g_devices.mics.empty()) {
@@ -535,7 +545,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int kColW = 452;   // 控件宽
             const int kLblX = 36;    // 标签列
 
-            mk(L"BUTTON", L"画面", BS_GROUPBOX, 16, 12, 568, 132, 0);
+            g_groupBoxes.push_back(mk(L"BUTTON", L"画面", BS_GROUPBOX, 16, 12, 568, 132, 0));
             mk(L"STATIC", L"显示器", SS_LEFT, kLblX, 44, 64, 22, 0);
             mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kColX, 42, kColW, 200, IDC_MONITOR);
             mk(L"STATIC", L"摄像头", SS_LEFT, kLblX, 78, 64, 22, 0);
@@ -543,14 +553,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mk(L"BUTTON", L"画中画（右下角）", BS_AUTOCHECKBOX, kColX, 108, 260, 24, IDC_PIP);
             CheckDlgButton(hwnd, IDC_PIP, g_cfg.video.pipEnabled ? BST_CHECKED : BST_UNCHECKED);
 
-            mk(L"BUTTON", L"声音（可同时勾选，两路会混音）", BS_GROUPBOX, 16, 152, 568, 108, 0);
+            g_groupBoxes.push_back(mk(L"BUTTON", L"声音（可同时勾选，两路会混音）", BS_GROUPBOX, 16, 152, 568, 108, 0));
             mk(L"BUTTON", L"麦克风", BS_AUTOCHECKBOX, kLblX, 180, 76, 24, IDC_MIC_ENABLE);
-            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 116, 178, 444, 200, IDC_MIC);
-            mk(L"BUTTON", L"系统声音（电脑正在播放的音频）", BS_AUTOCHECKBOX, kLblX, 214, 500, 24,
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 116, 178, 372, 200, IDC_MIC);
+            mk(L"BUTTON", L"系统声音（电脑正在播放的音频）", BS_AUTOCHECKBOX, kLblX, 214, 420, 24,
                IDC_SYS_ENABLE);
-            mk(L"BUTTON", L"开麦", BS_PUSHBUTTON, 500, 212, 84, 28, IDC_MIC_TOGGLE);
+            mk(L"BUTTON", L"开麦", BS_OWNERDRAW, 496, 211, 88, 30, IDC_MIC_TOGGLE);
 
-            mk(L"BUTTON", L"推流", BS_GROUPBOX, 16, 268, 568, 164, 0);
+            g_groupBoxes.push_back(mk(L"BUTTON", L"推流", BS_GROUPBOX, 16, 268, 568, 164, 0));
             mk(L"STATIC", L"地址", SS_LEFT, kLblX, 298, 64, 22, 0);
             mk(L"EDIT", U2W(g_cfg.stream.url).c_str(), ES_AUTOHSCROLL, kColX, 296, kColW, 26, IDC_URL);
             mk(L"STATIC", L"密钥", SS_LEFT, kLblX, 332, 64, 22, 0);
@@ -564,6 +574,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             EnableWindow(GetDlgItem(hwnd, IDC_STOP), FALSE);
 
             mk(L"STATIC", L"正在枚举设备…", SS_LEFT | SS_CENTERIMAGE, 16, 444, 462, 26, IDC_STATUS);
+            // 分组框必须在所有控件之下：否则它重绘时会盖住叠在上面的按钮
+            for (HWND g : g_groupBoxes)
+                ::SetWindowPos(g, HWND_BOTTOM, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             HWND link = mk(L"STATIC", L"GitHub 仓库", SS_NOTIFY | SS_CENTERIMAGE,
                          486, 446, 106, 22, IDC_GITHUB);
             if (link && g_linkFont) SendMessageW(link, WM_SETFONT, (WPARAM)g_linkFont, TRUE);
@@ -673,7 +687,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lp;
-            if (dis && dis->CtlID == IDC_START) {
+            if (dis && (dis->CtlID == IDC_START || dis->CtlID == IDC_MIC_TOGGLE)) {
                 DrawPrimaryButton(dis);
                 return TRUE;
             }
