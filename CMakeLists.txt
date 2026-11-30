@@ -45,6 +45,7 @@ add_executable(SimpleStreamer WIN32
     src/app/selftest.cpp
     src/app/smoke.cpp
     src/app/gui.cpp
+    src/infra/audio_convert.cpp
     src/infra/common.cpp
     src/infra/error.cpp
     src/infra/log.cpp

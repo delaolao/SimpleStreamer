@@ -1,5 +1,6 @@
 #include <winsock2.h>  // 先于 windows.h：需要 WSAE* 常量
 #include "ss/selftest.h"
+#include "ss/audio_convert.h"
 
 #include "ss/config.h"
 #include "ss/error.h"
@@ -268,6 +269,68 @@ void TestErrorMapping(Runner& r) {
     r.Check(e.StatusText().find(L"E101") != std::wstring::npos, "StatusText 含错误码");
 }
 
+// ---------------- 音频格式转换 ----------------
+void TestAudioConvert(Runner& r) {
+    // 44.1k 立体声 16bit：1 秒输入应得到约 48000 输出帧
+    ResampleState st;
+    std::vector<i16> out;
+    std::vector<i16> in(44100 * 2);
+    for (int i = 0; i < 44100; ++i) {
+        const i16 v = (i16)((i % 200) * 100 - 10000);
+        in[(size_t)i * 2] = v;
+        in[(size_t)i * 2 + 1] = v;
+    }
+    PcmFormat f;
+    f.rate = 44100;
+    f.channels = 2;
+    f.bits = 16;
+    const u32 n = AppendPcm48((const u8*)in.data(), 44100, f, st, out);
+    r.Check(n >= 47000 && n <= 48500, "44.1k → 48k 重采样帧率正确");
+
+    ResampleState st2;
+    std::vector<i16> out2;
+    const u32 n1 = AppendPcm48((const u8*)in.data(), 22050, f, st2, out2);
+    const u32 n2 = AppendPcm48((const u8*)(in.data() + 22050 * 2), 22050, f, st2, out2);
+    r.Check(n1 + n2 >= n - 2 && n1 + n2 <= n + 2, "重采样分块输入与整块输入等价");
+
+    ResampleState st3;
+    std::vector<i16> out3;
+    std::vector<i16> mono(480, 1000);
+    PcmFormat fm;
+    fm.channels = 1;
+    const u32 n3 = AppendPcm48((const u8*)mono.data(), 480, fm, st3, out3);
+    r.Check(n3 == 480 && out3.size() == 960 && out3[0] == out3[1], "单声道复制到双声道");
+
+    ResampleState st4;
+    std::vector<i16> out4;
+    u8 s24[3] = {0xFF, 0xFF, 0x7F};
+    PcmFormat f24;
+    f24.channels = 1;
+    f24.bits = 24;
+    AppendPcm48(s24, 1, f24, st4, out4);
+    r.Check(!out4.empty() && out4[0] > 32000, "24-bit 样本解码正确");
+
+    ResampleState st5;
+    std::vector<i16> out5;
+    float fv[2] = {0.5f, -0.5f};
+    PcmFormat ff;
+    ff.channels = 2;
+    ff.bits = 32;
+    ff.isFloat = true;
+    AppendPcm48((const u8*)fv, 1, ff, st5, out5);
+    r.Check(out5.size() == 2 && out5[0] > 16000 && out5[1] < -16000, "float32 样本解码正确");
+
+    ResampleState st6;
+    std::vector<i16> out6;
+    float sur[6] = {0.8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    PcmFormat f6;
+    f6.channels = 6;
+    f6.bits = 32;
+    f6.isFloat = true;
+    AppendPcm48((const u8*)sur, 1, f6, st6, out6);
+    r.Check(out6.size() == 2 && out6[0] > 24000 && std::abs((int)out6[1]) < 200,
+            "5.1 下混到双声道");
+}
 // ---------------- 脱敏 ----------------
 void TestRedact(Runner& r) {
     r.Section("日志脱敏（§8.2.8）");
@@ -433,6 +496,7 @@ int RunSelfTest(const std::wstring& transcriptPath) {
     TestUrl(r);
     TestConfig(r, root);
     TestErrorMapping(r);
+    TestAudioConvert(r);
     TestFlv(r);
     TestRedact(r);
     TestLogFile(r, root);

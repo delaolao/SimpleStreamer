@@ -1,5 +1,6 @@
 ﻿#include "ss/isource.h"
 #include "ss/log.h"
+#include "ss/audio_convert.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -152,6 +153,10 @@ public:
         m_isFloat = IsFloatFormat(m_mix);
         m_channels = m_mix->nChannels;
         m_rate = m_mix->nSamplesPerSec;
+        m_bits = m_mix->wBitsPerSample ? m_mix->wBitsPerSample : 16;
+        m_blockAlign = m_mix->nBlockAlign;
+        m_rs.Reset();
+        m_carry.clear();
 
         wchar_t desc[192];
         std::swprintf(desc, 192, L"%s %u Hz / %u ch / %u bit / %s",
@@ -278,46 +283,17 @@ private:
 
     // 统一转成 48k/2ch/16bit。混音格式通常是 48k float，因此常态路径是
     // "float32 -> int16 + 单声道复制"，不需要重采样。
+    // 把设备给的任意格式统一成 48k/2ch/s16（重采样、位深、下混都在 audio_convert 里）
     void AppendConverted(const BYTE* data, UINT32 frames) {
-        const bool needResample = (m_rate != 48000);
-        if (needResample) {
-            // M1 暂不实现重采样：设备混音率非 48k 时告警一次并丢样本
-            static bool warned = false;
-            if (!warned) {
-                SS_LOG_WARN("audio: 设备 %u Hz ≠ 48000，M1 未实现重采样（M2 接入 MF Resampler）",
-                            m_rate);
-                warned = true;
-            }
-            m_dropped += frames;
-            return;
-        }
-        m_carry.reserve(m_carry.size() + (size_t)frames * 2);
-        if (m_isFloat) {
-            const float* f = reinterpret_cast<const float*>(data);
-            for (UINT32 i = 0; i < frames; ++i) {
-                if (m_channels == 1) {
-                    const i16 s = ToS16(f[i]);
-                    m_carry.push_back(s);
-                    m_carry.push_back(s);
-                } else {
-                    m_carry.push_back(ToS16(f[(size_t)i * m_channels]));
-                    m_carry.push_back(ToS16(f[(size_t)i * m_channels + 1]));
-                }
-            }
-        } else {
-            const i16* p = reinterpret_cast<const i16*>(data);
-            for (UINT32 i = 0; i < frames; ++i) {
-                if (m_channels == 1) {
-                    m_carry.push_back(p[i]);
-                    m_carry.push_back(p[i]);
-                } else {
-                    m_carry.push_back(p[(size_t)i * m_channels]);
-                    m_carry.push_back(p[(size_t)i * m_channels + 1]);
-                }
-            }
-        }
+        if (!data || frames == 0) return;
+        PcmFormat fmt;
+        fmt.rate = m_rate;
+        fmt.channels = m_channels;
+        fmt.bits = m_bits;
+        fmt.isFloat = m_isFloat;
+        fmt.blockAlign = m_blockAlign;
+        AppendPcm48(data, frames, fmt, m_rs, m_carry);
     }
-
     ComPtr<IMMDeviceEnumerator> m_enum;
     ComPtr<IAudioClient> m_client;
 
@@ -334,6 +310,9 @@ private:
     bool m_isFloat = true;
     u32 m_channels = 1;
     u32 m_rate = 48000;
+    u32 m_bits = 16;        // 容器位深（16/24/32）
+    u32 m_blockAlign = 0;   // 每帧字节数，来自 WAVEFORMATEX
+    ResampleState m_rs;     // 重采样相位（跨块连续，避免块边界咔哒声）
     std::wstring m_formatDesc;
     std::vector<i16> m_carry;
     std::atomic<u64> m_dropped{0};
