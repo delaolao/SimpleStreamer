@@ -374,6 +374,8 @@ int RunSmoke(const SmokeOptions& opt) {
         comp = CreateD3DCompositor();
         hr = comp->Init(dev.Get(), ctx.Get(), (u32)opt.width, (u32)opt.height, opt.pip);
         if (FAILED(hr)) {
+            Fail(ErrCode::E500, L"视频合成器初始化失败（显卡驱动异常）");
+            rc = 2;
             SS_LOG_ERROR("smoke: compositor init %s", FormatHr(hr).c_str());
             break;
         }
@@ -383,6 +385,8 @@ int RunSmoke(const SmokeOptions& opt) {
         const bool wantFlv = !opt.flvFile.empty();
         const bool wantRtmp = !opt.rtmpUrl.empty();
         if (wantNv12 && !out.Open(opt.outFile)) {
+            Fail(ErrCode::E500, L"无法创建 NV12 输出文件；请检查路径是否可写");
+            rc = 2;
             SS_LOG_ERROR("smoke: 无法创建 NV12 输出");
             break;
         }
@@ -403,6 +407,8 @@ int RunSmoke(const SmokeOptions& opt) {
             std::vector<u8> avcC;
             hr = venc->Init((u32)opt.width, (u32)opt.height, (u32)opt.fps, opt.videoKbps, avcC);
             if (FAILED(hr)) {
+                Fail(ErrCode::E200, L"视频编码器初始化失败；可设置环境变量 SS_FORCE_SW_ENCODER=1 改用软件编码");
+                rc = 2;
                 SS_LOG_ERROR("smoke: 视频编码器初始化失败 %s", FormatHr(hr).c_str());
                 break;
             }
@@ -425,6 +431,8 @@ int RunSmoke(const SmokeOptions& opt) {
 
             if (wantFlv) {
                 if (!flv.Open(opt.flvFile)) {
+                    Fail(ErrCode::E500, L"无法创建 FLV 输出文件；请检查路径是否可写");
+                    rc = 2;
                     SS_LOG_ERROR("smoke: 无法创建 FLV 输出");
                     break;
                 }
@@ -443,12 +451,16 @@ int RunSmoke(const SmokeOptions& opt) {
                 hr = strm->Connect(opt.rtmpUrl, opt.rtmpKey, 8000);
                 if (FAILED(hr)) {
                     SS_LOG_ERROR("smoke: RTMP 连接失败");
+                    Fail(ErrCode::E300, L"连不上推流服务器；请检查地址、端口与网络");
+                    rc = 2;
                     strm.reset();
                     break;
                 }
                 hr = strm->Publish(std::string());
                 if (FAILED(hr)) {
                     SS_LOG_ERROR("smoke: RTMP 发布失败");
+                    Fail(ErrCode::E301, L"服务器拒绝发布；请检查推流密钥是否正确");
+                    rc = 2;
                     strm.reset();
                     break;
                 }
@@ -522,6 +534,8 @@ int RunSmoke(const SmokeOptions& opt) {
             sd.Usage = D3D11_USAGE_STAGING;
             sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             if (FAILED(dev->CreateTexture2D(&sd, nullptr, staging.GetAddressOf()))) {
+                Fail(ErrCode::E500, L"创建画面暂存纹理失败（显存不足或显卡驱动异常）");
+                rc = 2;
                 SS_LOG_ERROR("smoke: 创建暂存纹理失败");
                 break;
             }
@@ -538,6 +552,8 @@ int RunSmoke(const SmokeOptions& opt) {
             }
         }
         if (!haveDesktop) {
+            Fail(ErrCode::E100, L"2 秒内没有采到桌面画面；请检查是否锁屏或被安全软件拦截");
+            rc = 2;
             SS_LOG_ERROR("smoke: 2 秒内没有采到桌面帧");
             break;
         }
