@@ -502,8 +502,8 @@ int RunSmoke(const SmokeOptions& opt) {
             if (wantNv12) pcmFile.Open(opt.outFile + L".pcm");
             audioRun = true;
             audioThread = std::thread([&] {
-                DWORD taskIdx = 0;
-                HANDLE mm = ::AvSetMmThreadCharacteristicsW(L"Audio", &taskIdx);
+                // 不要在这里启用 MMCSS（AvSetMmThreadCharacteristics）：实测会让进程在退出时
+                // 在 ntdll 里触发断言崩溃（0xC000070A / 0xC000000D，约 25% 概率）。
                 std::vector<i16> buf(1024 * 2);
                 while (audioRun.load(std::memory_order_relaxed)) {
                     int n = audio->Read(buf.data(), 1024, 100);
@@ -518,7 +518,7 @@ int RunSmoke(const SmokeOptions& opt) {
                     if (pcmFile.h != INVALID_HANDLE_VALUE)
                         pcmFile.Write(buf.data(), (size_t)n * 2 * sizeof(i16));
                     if (aenc) pcmQ.Push(buf.data(), n);
-                if (mm) ::AvRevertMmThreadCharacteristics(mm);
+
                 }
             });
 
@@ -879,7 +879,14 @@ int RunSmoke(const SmokeOptions& opt) {
     std::thread tDesktop([&] {
         if (desktop) desktop->Stop();
     });
-    if (camera) camera->Stop();
+    if (camera) {
+        camera->Stop();
+        if (camera->Abandoned()) {
+            // 采集线程仍在跑：绝不能析构对象，整体泄漏（进程马上退出）
+            SS_LOG_WARN("teardown: 摄像头线程未退出，泄漏该对象以避免崩溃");
+            (void)camera.release();
+        }
+    }
     if (audio) audio->Stop();
     if (tDesktop.joinable()) tDesktop.join();
     SS_LOG_INFO("teardown: 4/5 关闭 MF");

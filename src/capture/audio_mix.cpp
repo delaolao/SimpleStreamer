@@ -1,4 +1,4 @@
-// 两路音频混音：麦克风 + 系统声音（回环）可同时启用。
+﻿// 两路音频混音：麦克风 + 系统声音（回环）可同时启用。
 // 约定：传入的子源必须已经 Start() 过（设备已打开），本类只负责泵数据与混音。
 #include "ss/isource.h"
 #include "ss/log.h"
@@ -64,9 +64,7 @@ private:
     static constexpr size_t kCap = 48000 * 2 * 2;   // 2 秒
 
     void Loop() {
-        // 音频线程进入 MMCSS 的 Audio 类别，降低高负载下的调度抖动
-        DWORD taskIdx = 0;
-        HANDLE mm = nullptr; (void)taskIdx;   // 试验：暂时禁用 MMCSS
+        // 不用 MMCSS：实测会导致退出时 ntdll 断言崩溃（见 smoke.cpp 同名注释）
         std::vector<i16> tmp(1024 * 2);
         while (m_run.load(std::memory_order_relaxed)) {
             const int n = m_src->Read(tmp.data(), 1024, 100);
@@ -82,7 +80,7 @@ private:
             }
             m_cv.notify_all();
         }
-        if (mm) ::AvRevertMmThreadCharacteristics(mm);
+
     }
 
     std::unique_ptr<IAudioSource> m_src;

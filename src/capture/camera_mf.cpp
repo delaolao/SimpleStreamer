@@ -198,9 +198,9 @@ public:
 
     void Stop() override {
         m_run = false;
-        // 关键：worker 可能正阻塞在 ReadSample 上（摄像头被占用/设备异常时会一直不返回）。
-        // 先 Flush 打断它，再有界等待；等不到就 detach —— 宁可泄漏一个线程，
-        // 也不能让老师点"停止"之后进程卡死退不出去。
+        // worker 可能正阻塞在 ReadSample 上（设备被占用/异常时不返回）。
+        // 先 Flush 打断，再有界等待；等不到就放弃 —— 但放弃之后**绝不能**释放
+        // m_reader / 纹理：线程还在用它们，释放就是 0xC000070A 崩溃。
         if (m_reader) m_reader->Flush(kFirstVideo);
         if (m_thread.joinable()) {
             bool done = false;
@@ -211,8 +211,10 @@ public:
             if (done) {
                 m_thread.join();
             } else {
-                SS_LOG_ERROR("camera: 采集线程 3 秒未退出，放弃 join（避免卡死退出）");
+                SS_LOG_ERROR("camera: 采集线程 3 秒未退出，放弃 join（资源整体泄漏，避免崩溃）");
+                m_abandoned = true;
                 m_thread.detach();
+                return;   // 什么都不释放：线程还在用 m_reader / m_tex
             }
         }
         if (m_reader) m_reader.Reset();
@@ -222,6 +224,8 @@ public:
         }
         for (auto& t : m_tex) t.Reset();
     }
+
+    bool Abandoned() const override { return m_abandoned; }
 
     bool TryGetLatest(RawFrame& out) override {
         std::lock_guard<std::mutex> lk(m_mu);
@@ -346,6 +350,7 @@ private:
     int m_lastSlot = -1;   // 最近一次交给合成器的纹理下标
     std::atomic<u64> m_skipped{0};   // 因三张纹理都在用而丢掉的帧数
     std::atomic<bool> m_loopDone{false};   // 采集线程已退出（Stop 的有界等待用）
+    bool m_abandoned = false;   // 停止时线程卡死，资源不释放
     std::thread m_thread;
     std::atomic<bool> m_run{false};
     std::atomic<u64> m_frames{0};

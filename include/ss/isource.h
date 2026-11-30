@@ -43,6 +43,8 @@ public:
     virtual HRESULT Enumerate(std::vector<CameraInfo>& out) = 0;
     // 请求 1280x720@30 NV12；converted=true 表示使用了原生格式，管线内需转换
     virtual HRESULT Start(const std::wstring& deviceId, bool& converted) = 0;
+    // true = 停止时线程卡死被放弃，上层必须泄漏本对象（不能析构）
+    virtual bool Abandoned() const { return false; }
 };
 
 // 音频源：固定对外 48 kHz / 2ch / 16-bit；内部完成重采样与声道复制。
