@@ -1,4 +1,4 @@
-﻿#include "ss/audio_mic_slot.h"
+#include "ss/audio_mic_slot.h"
 
 #include "ss/log.h"
 
@@ -71,15 +71,12 @@ public:
 
 
         if (src) {
+            // 关键：直接返回 WASAPI 实际交付的帧数（通常约 480 帧 / 10ms）。
+            // 以前这里把不足部分补零凑满 1024 帧，等于每 10ms 制造 544 帧静音缝，
+            // AAC 编码后变成宽带噪声（实测 54.6% 的样本为精确零、649 段 544 样本静音）。
+            // 下游（混音器 Child 环形缓冲）本来就能处理不等长数据，不需要补齐。
             const int n = src->Read(dst, frames, timeoutMs);
-
-            if (n > 0) {
-                if (n == frames) return n;
-                // 读到的比要求的少：补齐静音，保证给下游的永远是整数帧
-                std::fill(dst + (size_t)n * kChannels, dst + (size_t)frames * kChannels, (i16)0);
-                return frames;
-            }
-            // 设备出错/超时：本帧补静音，下一帧再试
+            return n > 0 ? n : 0;
         }
 
         PaceSilence(frames);

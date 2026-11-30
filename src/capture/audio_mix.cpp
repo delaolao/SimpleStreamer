@@ -1,7 +1,10 @@
-﻿// 两路音频混音：麦克风 + 系统声音（回环）可同时启用。
+// 两路音频混音：麦克风 + 系统声音（回环）可同时启用。
 // 约定：传入的子源必须已经 Start() 过（设备已打开），本类只负责泵数据与混音。
 #include "ss/isource.h"
 #include "ss/log.h"
+
+#include <avrt.h>
+#pragma comment(lib, "avrt.lib")
 
 #include <algorithm>
 #include <condition_variable>
@@ -54,6 +57,9 @@ private:
     static constexpr size_t kCap = 48000 * 2 * 2;   // 2 秒
 
     void Loop() {
+        // 音频线程进入 MMCSS 的 Audio 类别，降低高负载下的调度抖动
+        DWORD taskIdx = 0;
+        HANDLE mm = ::AvSetMmThreadCharacteristicsW(L"Audio", &taskIdx);
         std::vector<i16> tmp(1024 * 2);
         while (m_run.load(std::memory_order_relaxed)) {
             const int n = m_src->Read(tmp.data(), 1024, 100);
@@ -69,10 +75,12 @@ private:
             }
             m_cv.notify_all();
         }
+        if (mm) ::AvRevertMmThreadCharacteristics(mm);
     }
 
     std::unique_ptr<IAudioSource> m_src;
     std::thread m_thread;
+
     std::atomic<bool> m_run{false};
     std::mutex m_mu;
     std::condition_variable m_cv;
@@ -114,7 +122,13 @@ public:
             const size_t n = (size_t)frames * 2;
             for (size_t i = 0; i < n; ++i) {
                 const int v = (int)dst[i] + (int)m_scratch[i];
-                dst[i] = (i16)(v > 32767 ? 32767 : (v < -32768 ? -32768 : v));
+                // 软限幅：26000（≈ -2 dBFS）以下完全线性，超过后按 1/4 斜率收口。
+                // 直接硬钳位在麦克风音量大 + 系统声音同时播放时会出爆音。
+                int o = v;
+                const int kKnee = 26000;
+                if (v > kKnee) o = kKnee + (v - kKnee) / 4;
+                else if (v < -kKnee) o = -kKnee + (v + kKnee) / 4;
+                dst[i] = (i16)(o > 32767 ? 32767 : (o < -32768 ? -32768 : o));
             }
             return frames;
         }

@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -502,6 +502,8 @@ int RunSmoke(const SmokeOptions& opt) {
             if (wantNv12) pcmFile.Open(opt.outFile + L".pcm");
             audioRun = true;
             audioThread = std::thread([&] {
+                DWORD taskIdx = 0;
+                HANDLE mm = ::AvSetMmThreadCharacteristicsW(L"Audio", &taskIdx);
                 std::vector<i16> buf(1024 * 2);
                 while (audioRun.load(std::memory_order_relaxed)) {
                     int n = audio->Read(buf.data(), 1024, 100);
@@ -516,8 +518,10 @@ int RunSmoke(const SmokeOptions& opt) {
                     if (pcmFile.h != INVALID_HANDLE_VALUE)
                         pcmFile.Write(buf.data(), (size_t)n * 2 * sizeof(i16));
                     if (aenc) pcmQ.Push(buf.data(), n);
+                if (mm) ::AvRevertMmThreadCharacteristics(mm);
                 }
             });
+
         }
 
         // ---- NV12 暂存纹理 ----
@@ -796,6 +800,22 @@ int RunSmoke(const SmokeOptions& opt) {
                       avgDump, (long long)pacer.SkippedTicks(),
                       (unsigned long long)(camera ? camera->SkippedFrames() : 0));
         SS_LOG_INFO("smoke: %s", line);
+        // 音频速率自检：帧数应与时长基本一致（48 kHz）。
+        // 补零凑块、丢帧、重采样错误都会让这个比值明显偏离 1，直接告警。
+        {
+            const double secs = opt.fps > 0 ? (double)totalTicks / opt.fps : 0.0;
+            const double af = (double)audioFrames.load();
+            if (secs > 1.0 && af > 0) {
+                const double ratio = af / (secs * 48000.0);
+                if (ratio < 0.8 || ratio > 1.25) {
+                    SS_LOG_WARN("smoke: 音频速率异常 %.2f×（%.0f 帧 / %.1f 秒），"
+                                "可能存在补零或丢帧",
+                                ratio, af, secs);
+                } else {
+                    SS_LOG_INFO("smoke: 音频速率 %.2f×（正常）", ratio);
+                }
+            }
+        }
         SS_LOG_INFO("smoke: audio frames=%llu peak=%.1f dBFS",
                     (unsigned long long)audioFrames.load(),
                     peak > 0 ? 20.0 * std::log10(peak) : -999.0);
