@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 // 音频格式转换：任意采样率 / 位深 / 声道数 → 48 kHz 双声道 s16。
 //
 // 为什么单独抽出来：真实教室里的采集设备五花八门——44.1 kHz 的 USB 摄像头麦克风、
@@ -16,6 +16,7 @@ struct PcmFormat {
     u32 bits = 16;         // 容器位深：16 / 24 / 32
     bool isFloat = false;  // true = IEEE float32（此时 bits 视作 32）
     u32 blockAlign = 0;    // 每帧字节数；0 = 由上面推导
+    u32 channelMask = 0;   // WAVEFORMATEXTENSIBLE.dwChannelMask；0 = 按默认顺序
 };
 
 // 跨块保持的重采样状态（块边界处必须连续，否则每块首尾会有咔哒声）

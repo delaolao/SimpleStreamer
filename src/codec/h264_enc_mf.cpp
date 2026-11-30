@@ -1,4 +1,4 @@
-// MF H.264 编码器封装：异步 MFT，独立线程跑事件循环
+﻿// MF H.264 编码器封装：异步 MFT，独立线程跑事件循环
 #include "ss/icodec.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
@@ -237,7 +237,8 @@ private:
 
         // 硬件异常时的逃生开关：README 与错误提示都提到它，必须真的生效
         wchar_t swFlag[8] = {};
-        const bool forceSw = ::GetEnvironmentVariableW(L"SS_FORCE_SW_ENCODER", swFlag, 8) > 0;
+        const bool forceSw = ::GetEnvironmentVariableW(L"SS_FORCE_SW_ENCODER", swFlag, 8) > 0 &&
+                            swFlag[0] == L'1';   // 只认 1：设为 0 不应强制软件编码
         if (forceSw && !hw.empty()) SS_LOG_INFO("h264: SS_FORCE_SW_ENCODER=1，跳过硬件编码器");
         for (auto& c : hw) {
             if (forceSw) break;

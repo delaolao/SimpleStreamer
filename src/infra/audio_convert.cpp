@@ -1,4 +1,4 @@
-#include "ss/audio_convert.h"
+﻿#include "ss/audio_convert.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,10 +44,39 @@ inline float DecodeSample(const u8* frame, int c, const PcmFormat& f) {
     return (float)((double)v / 32768.0);
 }
 
+// 声道掩码里的位定义（ksmedia.h 的 SPEAKER_*），按位从低到高对应缓冲区里的声道顺序。
+constexpr u32 kFL = 0x1, kFR = 0x2, kFC = 0x4, kLFE = 0x8, kBL = 0x10, kBR = 0x20,
+              kBC = 0x100, kSL = 0x200, kSR = 0x400;
+
+// 按掩码找出某个逻辑声道在缓冲区里的下标；找不到返回 -1。
+inline int IndexOfSpeaker(u32 mask, u32 want) {
+    if (!(mask & want)) return -1;
+    int idx = 0;
+    for (u32 b = 1; b; b <<= 1) {
+        if (mask & b) {
+            if (b == want) return idx;
+            ++idx;
+        }
+    }
+    return -1;
+}
+
 // 多声道下混到 L/R。
-// 依据标准声道顺序 FL, FR, FC, LFE, BL, BR（WAVEFORMATEX 默认顺序）：
-// L = FL + 0.707·FC + 0.707·BL，R = FR + 0.707·FC + 0.707·BR，LFE 忽略。
+// 有通道掩码时严格按掩码取声道（5.0 / 7.1 / 侧环绕都能正确对应）；
+// 没有掩码时退回标准顺序 FL, FR, FC, LFE, BL, BR。
+// L = FL + 0.707·FC + 0.707·(BL|SL)，R 同理，LFE 忽略。
 inline void Downmix(const u8* frame, const PcmFormat& f, float& l, float& r) {
+    if (f.channelMask && (f.channels > 2)) {
+        auto get = [&](u32 spk) -> float {
+            const int idx = IndexOfSpeaker(f.channelMask, spk);
+            return idx >= 0 ? DecodeSample(frame, idx, f) : 0.0f;
+        };
+        const float fl = get(kFL), fr = get(kFR), fc = get(kFC);
+        const float bl = get(kBL), br = get(kBR), sl = get(kSL), sr = get(kSR);
+        l = fl + 0.7071f * fc + 0.7071f * std::max(bl, sl);
+        r = fr + 0.7071f * fc + 0.7071f * std::max(br, sr);
+        return;
+    }
     switch (f.channels) {
         case 1:
             l = r = DecodeSample(frame, 0, f);
@@ -81,6 +110,10 @@ inline void Downmix(const u8* frame, const PcmFormat& f, float& l, float& r) {
 u32 AppendPcm48(const u8* data, u32 frames, const PcmFormat& fmt, ResampleState& st,
                 std::vector<i16>& out) {
     if (!data || frames == 0) return 0;
+    // 只支持 16/24/32-bit 整型与 float32；其它位深（如 8-bit）直接拒绝，
+    // 否则会按 16-bit 解释，得到满屏噪声。
+    if (fmt.isFloat ? (fmt.bits != 32) : (fmt.bits != 16 && fmt.bits != 24 && fmt.bits != 32))
+        return 0;
 
     const u32 inBytes = (fmt.bits + 7) / 8;
     const u32 align = fmt.blockAlign ? fmt.blockAlign : fmt.channels * inBytes;

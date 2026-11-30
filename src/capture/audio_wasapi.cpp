@@ -155,6 +155,11 @@ public:
         m_rate = m_mix->nSamplesPerSec;
         m_bits = m_mix->wBitsPerSample ? m_mix->wBitsPerSample : 16;
         m_blockAlign = m_mix->nBlockAlign;
+        m_channelMask = 0;
+        if (m_mix->cbSize >= 22) {   // WAVEFORMATEXTENSIBLE
+            const WAVEFORMATEXTENSIBLE* we = (const WAVEFORMATEXTENSIBLE*)m_mix;
+            m_channelMask = we->dwChannelMask;
+        }
         m_rs.Reset();
         m_carry.clear();
 
@@ -260,7 +265,11 @@ public:
             if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) {
                 AppendConverted(data, got);
             } else {
-                m_carry.insert(m_carry.end(), (size_t)got * 2, (i16)0);
+                // 静音包也必须走同一套转换：否则 44.1k 设备在静音期只产出 44.1k 帧、
+                // 重采样相位也不推进，恢复声音时会出现时间线漂移或跳变。
+                const size_t bytes = (size_t)got * (m_blockAlign ? m_blockAlign : m_channels * 4);
+                if (m_zeroBuf.size() < bytes) m_zeroBuf.assign(bytes, 0);
+                AppendConverted(m_zeroBuf.data(), got);
             }
             m_cap->ReleaseBuffer(got);
 
@@ -292,6 +301,7 @@ private:
         fmt.bits = m_bits;
         fmt.isFloat = m_isFloat;
         fmt.blockAlign = m_blockAlign;
+        fmt.channelMask = m_channelMask;
         AppendPcm48(data, frames, fmt, m_rs, m_carry);
     }
     ComPtr<IMMDeviceEnumerator> m_enum;
@@ -312,9 +322,11 @@ private:
     u32 m_rate = 48000;
     u32 m_bits = 16;        // 容器位深（16/24/32）
     u32 m_blockAlign = 0;   // 每帧字节数，来自 WAVEFORMATEX
+    u32 m_channelMask = 0;  // WAVEFORMATEXTENSIBLE 通道掩码
     ResampleState m_rs;     // 重采样相位（跨块连续，避免块边界咔哒声）
     std::wstring m_formatDesc;
     std::vector<i16> m_carry;
+    std::vector<u8> m_zeroBuf;   // 静音包转换用的零缓冲
     std::atomic<u64> m_dropped{0};
     ErrorSink m_sink;
 };

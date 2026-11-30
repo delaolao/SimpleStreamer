@@ -1,4 +1,4 @@
-"""FLV 结构检查器（L1 断言用，不依赖 ffmpeg）。
+﻿"""FLV 结构检查器（L1 断言用，不依赖 ffmpeg）。
 
 用法: python flv_inspect.py <file.flv> [--tags N]
 退出码: 0 = 结构符合预期；1 = 不符合
@@ -156,6 +156,20 @@ def main():
     if atags and not real_audio:
         print(f"FAIL: 有音频序列头但没有任何音频帧（{len(atags)} 个 tag 全是 config）")
         return 1
+    # 视频序列头必须排在音频配置与元数据之前（部分服务端在头部窗口内看不到 SPS/PPS 就放弃）
+    order = []
+    for i, t in enumerate(tags):
+        if t[0] == 9 and len(t[3]) > 1 and t[3][1] == 0:
+            order.append(("video_cfg", i))
+        elif t[0] == 8 and len(t[3]) > 1 and t[3][1] == 0:
+            order.append(("audio_cfg", i))
+        elif t[0] == 18:
+            order.append(("meta", i))
+    if order:
+        first = order[0][0]
+        if first != "video_cfg":
+            print(f"FAIL: 首个头部 tag 是 {first}，应为 video_cfg（顺序={[o[0] for o in order]}）")
+            return 1
     print(f"PASS: 视频 {len(vtags)} 帧, 音频 {len(real_audio)} 帧, 脚本 {len(script)}")
     return 0
 

@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -268,6 +268,10 @@ int RunSmoke(const SmokeOptions& opt) {
     u64 written = 0, emptyTicks = 0, tags = 0, videoPkts = 0, audioPkts = 0, sentBytes = 0;
     double composeMs = 0, dumpMs = 0;
     bool videoCfgWritten = false, audioCfgWritten = false;
+    // 视频序列头必须最先发。硬件编码器初始化时常常还拿不到 avcC，
+    // 这时把元数据和音频序列头先攒着，等首个视频配置出来再按序补发。
+    std::vector<std::vector<u8>> pendingTags;
+    std::vector<std::vector<u8>> pendingAudio;   // 序列头未发出前暂存的音频帧
 
     do {
         if (!CreateDevice(dev, ctx)) break;
@@ -461,13 +465,21 @@ int RunSmoke(const SmokeOptions& opt) {
                 videoCfgWritten = true;
             }
             mux->SetBitrateHint((u32)opt.videoKbps, (u32)(aenc ? opt.audioKbps : 0));
-            SinkTag(mux->Metadata());   // 必须在设置码率之后
+            if (videoCfgWritten) {
+                SinkTag(mux->Metadata());
+            } else {
+                pendingTags.push_back(mux->Metadata());   // 等视频配置先发
+            }
             if (aenc && !asc.empty()) {
                 EncodedPacket cfg;
                 cfg.isConfig = true;
                 cfg.data = asc;
-                SinkTag(mux->AudioTag(cfg));
-                audioCfgWritten = true;
+                if (videoCfgWritten) {
+                    SinkTag(mux->AudioTag(cfg));
+                } else {
+                    pendingTags.push_back(mux->AudioTag(cfg));
+                }
+                audioCfgWritten = videoCfgWritten;   // 排队时不算已发出
             }
             SS_LOG_INFO("smoke: 编码输出 avcC=%zu asc=%zu flv=%d rtmp=%d", avcC.size(), asc.size(),
                         wantFlv ? 1 : 0, wantRtmp ? 1 : 0);
@@ -581,9 +593,15 @@ int RunSmoke(const SmokeOptions& opt) {
                     EncodedPacket ap;
                     while (aenc->Poll(ap)) {
                         if (!ap.isConfig) {
+                        if (!audioCfgWritten && pendingAudio.size() < 128) {
+                            // 视频序列头还没就位时音频序列头在排队，
+                            // 这里先把帧攒住，否则 FLV 会出现"帧在前、头在后"。
+                            pendingAudio.push_back(mux->AudioTag(ap));
+                        } else {
                             SinkTag(mux->AudioTag(ap));
+                        }
                             ++audioPkts;
-                            audioCfgWritten = true;
+                            // 序列头是否已发出由上方队列逻辑决定，这里不置位
                         }
                     }
                 }
@@ -628,6 +646,12 @@ int RunSmoke(const SmokeOptions& opt) {
                                 if (!videoCfgWritten) {
                                     SinkTag(mux->VideoTag(vp));
                                     videoCfgWritten = true;
+                                    // 视频配置已就位：补发此前攒下的元数据/音频序列头
+                                    for (auto& pt : pendingTags) SinkTag(pt);
+                                    audioCfgWritten = true;
+                                    for (auto& at : pendingAudio) SinkTag(at);
+                                    pendingAudio.clear();
+                                    pendingTags.clear();
                                 }
                                 continue;
                             }
@@ -723,7 +747,13 @@ int RunSmoke(const SmokeOptions& opt) {
             EncodedPacket ap;
             while (aenc->Poll(ap)) {
                 if (!ap.isConfig) {
-                    SinkTag(mux->AudioTag(ap));
+                        if (!audioCfgWritten && pendingAudio.size() < 128) {
+                            // 视频序列头还没就位时音频序列头在排队，
+                            // 这里先把帧攒住，否则 FLV 会出现"帧在前、头在后"。
+                            pendingAudio.push_back(mux->AudioTag(ap));
+                        } else {
+                            SinkTag(mux->AudioTag(ap));
+                        }
                     ++audioPkts;
                 }
             }

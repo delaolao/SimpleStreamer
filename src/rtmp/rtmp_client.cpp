@@ -1,4 +1,4 @@
-﻿// RTMP 发布客户端：握手 + AMF0 + Chunk 流 + connect/createStream/publish + 保活
+// RTMP 发布客户端：握手 + AMF0 + Chunk 流 + connect/createStream/publish + 保活
 #include "ss/istreamer.h"
 #include "ss/log.h"
 #include "ss/url.h"
@@ -145,6 +145,8 @@ public:
         return rc;
     }
 
+    u64 TotalReceived() const { return m_totalReceived; }
+
     bool RecvFullTimeout(void* buf, size_t n, u32 timeoutMs) {
         char* p = (char*)buf;
         size_t got = 0;
@@ -155,6 +157,7 @@ public:
             int rc = RecvTimeout(p + got, (int)(n - got), (u32)(deadline - now));
             if (rc <= 0) return false;
             got += (size_t)rc;
+            m_totalReceived += (u64)rc;
         }
         return true;
     }
@@ -182,6 +185,7 @@ public:
 
 private:
     SOCKET m_sock = INVALID_SOCKET;
+    u64 m_totalReceived = 0;   // 累计收到字节（Acknowledgement 用）
     int m_lastError = 0;
     u64 m_received = 0;
     bool m_peerClosed = false;
@@ -554,27 +558,32 @@ private:
                     st.len = ((u32)hdr[3] << 16) | ((u32)hdr[4] << 8) | hdr[5];
                     st.type = hdr[6];
                 }
+                // 规范：0xFFFFFF 表示时间戳溢出，紧跟 4 字节扩展时间戳。
+                // 格式 0/1/2 都可能出现；格式 3 在前一块带扩展时间戳时也要重复这 4 字节。
+                const bool ext = (t == 0xFFFFFF);
+                u32 extVal = 0;
+                if (ext) {
+                    u8 e[4] = {};
+                    if (!m_transport.RecvFullTimeout(e, 4, 2000)) return false;
+                    extVal = ((u32)e[0] << 24) | ((u32)e[1] << 16) | ((u32)e[2] << 8) | e[3];
+                }
                 if (fmt == 0) {
                     // 11 字节消息头：ts(3) len(3) type(1) streamId(4 小端) = hdr[7..10]。
-                    // 旧代码读 hdr[8..11]：streamId 错位一个字节，且越过了 11 字节缓冲区。
                     st.sid = (u32)hdr[7] | ((u32)hdr[8] << 8) | ((u32)hdr[9] << 16) |
                              ((u32)hdr[10] << 24);
-                    st.ts = t;
-                    st.delta = t;
-                    st.hasExtTs = (t == 0xFFFFFF);
-                    if (st.hasExtTs) {
-                        // 扩展时间戳：消息头后紧跟 4 字节（大端）
-                        u8 ext[4] = {};
-                        if (!m_transport.RecvFullTimeout(ext, 4, 2000)) return false;
-                        st.ts = ((u32)ext[0] << 24) | ((u32)ext[1] << 16) |
-                                ((u32)ext[2] << 8) | ext[3];
-                        st.delta = st.ts;
-                    }
-                } else {
-                    st.delta = t;
+                    st.ts = ext ? extVal : t;
+                    st.delta = st.ts;
+                    st.hasExtTs = ext;
+                } else if (fmt == 1) {
+                    st.delta = ext ? extVal : t;   // 增量时间戳
                     st.ts += st.delta;
+                    st.hasExtTs = ext;
+                } else {
+                    st.ts = ext ? extVal : t;      // 绝对时间戳
+                    st.hasExtTs = ext;
                 }
             } else {
+                // fmt 3：沿用上一块的扩展时间戳状态（上面已按需读掉 4 字节）
                 if (!st.active) st.ts += st.delta;
             }
 
@@ -595,6 +604,16 @@ private:
             streamId = st.sid;
             ts = st.ts;
             payload.swap(st.buf);
+
+            // 按服务器窗口回 Acknowledgement：规范要求，不回时部分服务器会限流或断开
+            if (m_peerWindow > 0) {
+                const u64 got = m_transport.TotalReceived();
+                if (got - m_ackedBytes >= m_peerWindow) {
+                    u8 ack[4] = {(u8)(got >> 24), (u8)(got >> 16), (u8)(got >> 8), (u8)got};
+                    SendMessage(2, 3, 0, 0, ack, sizeof(ack));
+                    m_ackedBytes = got;
+                }
+            }
             st.buf.clear();
 
             // 控制消息就地处理
@@ -626,7 +645,11 @@ private:
                 m_peerWindow = ((u32)payload[0] << 24) | ((u32)payload[1] << 16) |
                                ((u32)payload[2] << 8) | payload[3];
                 SS_LOG_INFO("rtmp: 服务器 WindowAckSize=%u", m_peerWindow);
+            }
+            if (type == 3 && payload.size() >= 4) {
+                // 服务器发来的 Acknowledgement，正常，忽略
                 return ReadMessage(type, streamId, ts, payload, timeoutMs);
+
             }
             return true;
         }
@@ -850,6 +873,7 @@ private:
     u32 m_inChunkSize = 128;    // 对端 → 我：由对方的 SetChunkSize 决定
     u32 m_outChunkSize = 128;   // 我 → 对端：只由我们自己的 SetChunkSize 决定
     u32 m_peerWindow = 0;
+    u64 m_ackedBytes = 0;   // 上次回 Acknowledgement 时的累计字节数
     u32 m_streamId = 0;
     std::string m_lastStatusCode, m_lastStatusDesc;   // 供 publish 失败时给出准确原因
     bool m_published = false;

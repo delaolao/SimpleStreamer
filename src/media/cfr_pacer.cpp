@@ -66,7 +66,7 @@ i64 CfrPacer::WaitNext() {
         LARGE_INTEGER due;
         due.QuadPart = -remain;   // 负数 = 相对时间（100ns）
         if (::SetWaitableTimer(m_timer, &due, 0, nullptr, nullptr, FALSE)) {
-            ::WaitForSingleObject(m_timer, (DWORD)(remain / 2000 + 100));
+            ::WaitForSingleObject(m_timer, (DWORD)(remain / 10000 + 2));   // 100ns → ms
         }
     }
     return m_tick++;

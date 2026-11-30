@@ -330,6 +330,52 @@ void TestAudioConvert(Runner& r) {
     AppendPcm48((const u8*)sur, 1, f6, st6, out6);
     r.Check(out6.size() == 2 && out6[0] > 24000 && std::abs((int)out6[1]) < 200,
             "5.1 下混到双声道");
+
+    // 波形一致性：恒定值输入时输出必须恒定（能抓到块边界插值跳变）
+    {
+        ResampleState sw;
+        std::vector<i16> ow;
+        std::vector<i16> src(4410 * 2);
+        for (int i = 0; i < 4410; ++i) {
+            src[(size_t)i * 2] = 12000;
+            src[(size_t)i * 2 + 1] = 12000;
+        }
+        PcmFormat fw;
+        fw.rate = 44100;
+        fw.channels = 2;
+        AppendPcm48((const u8*)src.data(), 2205, fw, sw, ow);
+        AppendPcm48((const u8*)(src.data() + 2205 * 2), 2205, fw, sw, ow);
+        int maxDev = 0;
+        for (i16 v : ow) maxDev = std::max(maxDev, std::abs((int)v - 12000));
+        r.Check(maxDev <= 1, "重采样块边界波形连续（无跳变）");
+    }
+
+    // 24-in-32：容器 32 位、有效 24 位（高 24 位对齐）
+    {
+        ResampleState s32;
+        std::vector<i16> o32;
+        i32 v = (i32)0x7FFFFF00;
+        PcmFormat f32;
+        f32.channels = 1;
+        f32.bits = 32;
+        AppendPcm48((const u8*)&v, 1, f32, s32, o32);
+        r.Check(!o32.empty() && o32[0] > 32000, "32 位容器内 24 位有效样本解码正确");
+    }
+
+    // 5.0（无 LFE）：掩码 0x37 = FL|FR|FC|BL|BR
+    {
+        ResampleState s50;
+        std::vector<i16> o50;
+        float ch[5] = {0.5f, 0.0f, 0.0f, 0.0f, 0.0f};
+        PcmFormat f50;
+        f50.channels = 5;
+        f50.bits = 32;
+        f50.isFloat = true;
+        f50.channelMask = 0x37;
+        AppendPcm48((const u8*)ch, 1, f50, s50, o50);
+        r.Check(o50.size() == 2 && o50[0] > 15000 && std::abs((int)o50[1]) < 200,
+                "5.0 按通道掩码下混");
+    }
 }
 // ---------------- 脱敏 ----------------
 void TestRedact(Runner& r) {
