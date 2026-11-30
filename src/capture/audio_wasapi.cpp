@@ -154,6 +154,15 @@ public:
         m_channels = m_mix->nChannels;
         m_rate = m_mix->nSamplesPerSec;
         m_bits = m_mix->wBitsPerSample ? m_mix->wBitsPerSample : 16;
+        // 只支持 16/24/32 位整型与 float32。其它位深（如 8-bit 老设备）
+        // 必须在启动时明确报错，而不是"打开成功但永远没有声音"。
+        if (m_isFloat ? (m_bits != 32) : (m_bits != 16 && m_bits != 24 && m_bits != 32)) {
+            wchar_t msg[128];
+            std::swprintf(msg, 128, L"不支持的音频格式：%u 位 %s", m_bits,
+                          m_isFloat ? L"float" : L"pcm");
+            Report(ErrCode::E102, msg);
+            return E_INVALIDARG;
+        }
         m_blockAlign = m_mix->nBlockAlign;
         m_channelMask = 0;
         if (m_mix->cbSize >= 22) {   // WAVEFORMATEXTENSIBLE

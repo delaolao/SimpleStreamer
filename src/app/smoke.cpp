@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -587,22 +587,24 @@ int RunSmoke(const SmokeOptions& opt) {
             }
             const i64 tA0 = QpcNow100ns();
             if (aenc) {
+
                 const size_t n = pcmQ.Drain(audioBuf.data(), 4800);
                 if (n > 0) {
                     aenc->Submit(audioBuf.data(), (int)n, 0);
                     EncodedPacket ap;
                     while (aenc->Poll(ap)) {
                         if (!ap.isConfig) {
-                        if (!audioCfgWritten && pendingAudio.size() < 128) {
-                            // 视频序列头还没就位时音频序列头在排队，
-                            // 这里先把帧攒住，否则 FLV 会出现"帧在前、头在后"。
-                            pendingAudio.push_back(mux->AudioTag(ap));
-                        } else {
+                            if (!audioCfgWritten) {
+                                // 视频序列头还没就位：先攒着；攒满就丢（几毫秒音频），
+                                // 绝不能提前发 —— 否则会出现"音频帧早于音频序列头"。
+                                if (pendingAudio.size() < 128) pendingAudio.push_back(mux->AudioTag(ap));
+                                ++audioPkts;
+                                continue;
+                            }
                             SinkTag(mux->AudioTag(ap));
-                        }
                             ++audioPkts;
-                            // 序列头是否已发出由上方队列逻辑决定，这里不置位
                         }
+
                     }
                 }
             }

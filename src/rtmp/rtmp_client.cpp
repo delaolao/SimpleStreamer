@@ -579,11 +579,19 @@ private:
                     st.ts += st.delta;
                     st.hasExtTs = ext;
                 } else {
-                    st.ts = ext ? extVal : t;      // 绝对时间戳
+                    // 规范：格式 2 携带的是"增量"，与格式 1 一致（不是绝对时间戳）
+                    st.delta = ext ? extVal : t;
+                    st.ts += st.delta;
                     st.hasExtTs = ext;
+
                 }
             } else {
-                // fmt 3：沿用上一块的扩展时间戳状态（上面已按需读掉 4 字节）
+                // fmt 3：前一块带扩展时间戳时，这一块头里也会重复那 4 字节，
+                // 必须消费掉，否则会被当成 payload，导致解析失步。
+                if (st.hasExtTs) {
+                    u8 e[4] = {};
+                    if (!m_transport.RecvFullTimeout(e, 4, 2000)) return false;
+                }
                 if (!st.active) st.ts += st.delta;
             }
 

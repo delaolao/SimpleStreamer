@@ -375,6 +375,22 @@ void TestAudioConvert(Runner& r) {
         AppendPcm48((const u8*)ch, 1, f50, s50, o50);
         r.Check(o50.size() == 2 && o50[0] > 15000 && std::abs((int)o50[1]) < 200,
                 "5.0 按通道掩码下混");
+
+    // 7.1：后环绕与侧环绕必须相加（旧实现用 max 会丢掉其中一路）
+    {
+        ResampleState s71;
+        std::vector<i16> o71;
+        // 掩码 0x63F = FL|FR|FC|LFE|BL|BR|SL|SR，声道顺序 FL FR FC LFE BL BR SL SR
+        float ch71[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.4f, 0.0f, 0.2f, 0.0f};
+        PcmFormat f71;
+        f71.channels = 8;
+        f71.bits = 32;
+        f71.isFloat = true;
+        f71.channelMask = 0x63F;
+        AppendPcm48((const u8*)ch71, 1, f71, s71, o71);
+        // 期望 L ≈ 0.7071*(0.4+0.2) = 0.424 → ~13890；用 max 只有 0.283 → ~9270
+        r.Check(o71.size() == 2 && o71[0] > 12000, "7.1 后环绕与侧环绕相加下混");
+    }
     }
 }
 // ---------------- 脱敏 ----------------

@@ -73,8 +73,11 @@ inline void Downmix(const u8* frame, const PcmFormat& f, float& l, float& r) {
         };
         const float fl = get(kFL), fr = get(kFR), fc = get(kFC);
         const float bl = get(kBL), br = get(kBR), sl = get(kSL), sr = get(kSR);
-        l = fl + 0.7071f * fc + 0.7071f * std::max(bl, sl);
-        r = fr + 0.7071f * fc + 0.7071f * std::max(br, sr);
+        // 后环绕与侧环绕是两路独立内容，要相加而不是二选一
+        // （用 max 会逐样本挑一个，安静的一路会把另一路盖掉）。
+        // 每路仍按 -3 dB 衰减，最终由 ToS16 做限幅。
+        l = fl + 0.7071f * fc + 0.7071f * (bl + sl);
+        r = fr + 0.7071f * fc + 0.7071f * (br + sr);
         return;
     }
     switch (f.channels) {
