@@ -38,6 +38,7 @@ constexpr int IDC_MIC_ENABLE = 1010;
 constexpr int IDC_SYS_ENABLE = 1011;
 constexpr int IDC_QUALITY = 1012;
 constexpr int IDC_GITHUB = 1013;
+constexpr int IDC_MIC_TOGGLE = 1014;
 
 // 链接样式（comctl32 v6 才有 SysLink，本程序无清单，改用静态文本自己画）
 HFONT g_linkFont = nullptr;
@@ -73,6 +74,8 @@ RunStats g_lastStats;
 RunState g_state = RunState::Idle;
 bool g_errorShown = false;
 std::wstring g_errorStatus;
+std::atomic<int> g_micOn{0};   // 0 = 闭麦，1 = 开麦（推流中可切换）
+int g_micState = 0;
 // 运行轮次：StopStream 是 detach 收尾，旧线程的 WM_APP_DONE 可能晚于新一轮启动才到达，
 // 靠这个序号丢弃过期消息，否则会把界面 join 到新一轮的线程上（界面假死）。
 int g_runEpoch = 0;
@@ -215,11 +218,15 @@ void RefreshStatus() {
     std::wstring text = RunStateText(g_state);
     if (g_state == RunState::Error && !g_errorStatus.empty()) text = g_errorStatus;
     if (g_state == RunState::Streaming) {
-        wchar_t buf[160];
-        std::swprintf(buf, 160, L"%s · %.1f fps · %u kbps · 丢弃 %llu", text.c_str(),
-                      g_lastStats.fps, g_lastStats.kbps, (unsigned long long)g_lastStats.droppedTags);
+        const wchar_t* mic = g_lastStats.micState == 2     ? L"麦克风：开"
+                             : g_lastStats.micState == 1   ? L"麦克风：打开中"
+                             : g_lastStats.micState == 3   ? L"麦克风：打开失败"
+                                                           : L"麦克风：关";
+        wchar_t buf[224];
+        std::swprintf(buf, 224, L"%s · %.1f fps · %u kbps · 丢弃 %llu · %s", text.c_str(),
+                      g_lastStats.fps, g_lastStats.kbps,
+                      (unsigned long long)g_lastStats.droppedTags, mic);
         text = buf;
-        // 降级提示跟在指标后面：推流仍在进行，只是少了某一路源
         if (!g_degradedNote.empty()) text += L" · " + g_degradedNote;
     }
     SetWindowTextW(GetDlgItem(g_hwnd, IDC_STATUS), text.c_str());
@@ -231,6 +238,8 @@ void EnableInputs(bool on) {
         EnableWindow(GetDlgItem(g_hwnd, id), on);
     }
     EnableWindow(GetDlgItem(g_hwnd, IDC_STOP), !on);
+    // 开麦/闭麦按钮在推流中始终可用（这正是它的用途）
+    EnableWindow(GetDlgItem(g_hwnd, IDC_MIC_TOGGLE), TRUE);
 }
 
 // 控件可用性的唯一数据源：一律由 RunState 推导。
@@ -327,9 +336,10 @@ void FillCombos() {
     SendMessageW(mic, CB_SETCURSEL, 0, 0);
     // 默认只开"系统声音"：本项目主场景是桌面播放内容；麦克风可随时勾上，两路会混音
     CheckDlgButton(g_hwnd, IDC_SYS_ENABLE, BST_CHECKED);
+    // 记住老师上次的选择：上次开播就说话 → 默认勾上；上次先静音后开麦 → 默认不勾
     CheckDlgButton(g_hwnd, IDC_MIC_ENABLE,
-                   g_devices.mics.empty() ? BST_UNCHECKED : BST_UNCHECKED);
-    EnableWindow(mic, FALSE);
+                   (g_cfg.audio.micEnabled && !g_devices.mics.empty()) ? BST_CHECKED : BST_UNCHECKED);
+    EnableWindow(mic, IsDlgButtonChecked(g_hwnd, IDC_MIC_ENABLE) == BST_CHECKED);
 }
 
 void EnumerateAsync(HWND hwnd) {
@@ -376,6 +386,14 @@ std::wstring GetText(int id) {
     if (n <= 0) return L"";
     return std::wstring(buf, (size_t)n);
 }
+// 开麦/闭麦：只改开关，不碰管线其它部分（音轨始终存在）
+void ToggleMic() {
+    if (!g_running) return;
+    const int want = g_micOn.load() ? 0 : 1;
+    g_micOn = want;
+    SetWindowTextW(GetDlgItem(g_hwnd, IDC_MIC_TOGGLE), want ? L"闭麦" : L"开麦");
+}
+
 void StartStream(HWND hwnd) {
     SS_LOG_INFO("gui: 点击开始推流");
     if (g_running) return;
@@ -416,12 +434,16 @@ void StartStream(HWND hwnd) {
     }
 
     opt.useSystemAudio = IsDlgButtonChecked(hwnd, IDC_SYS_ENABLE) == BST_CHECKED;
-    opt.useMic = IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED;
-    const int micSel = GetComboData(IDC_MIC);
-    if (opt.useMic && micSel >= 0 && micSel < (int)g_devices.mics.size()) {
-        opt.micId = g_devices.mics[(size_t)micSel].id;
-    } else if (opt.useMic && g_devices.mics.empty()) {
-        opt.useMic = false;
+    opt.micOn = &g_micOn;
+    opt.micOnAtStart = IsDlgButtonChecked(hwnd, IDC_MIC_ENABLE) == BST_CHECKED;
+    g_micOn = opt.micOnAtStart ? 1 : 0;
+    // 只要有麦克风设备就建槽（推流中可随时开麦）；复选框只决定"开播时是否已经开着"
+    opt.useMic = false;
+    if (!g_devices.mics.empty()) {
+        opt.useMic = true;
+        const int micSel = GetComboData(IDC_MIC);
+        if (micSel >= 0 && micSel < (int)g_devices.mics.size())
+            opt.micId = g_devices.mics[(size_t)micSel].id;
     }
 
     opt.videoKbps = SelectedKbps();
@@ -480,6 +502,7 @@ void SaveCfgNow() {
     g_cfg.stream.key = W2U(Trim(GetText(IDC_KEY)));
     g_cfg.video.pipEnabled = IsDlgButtonChecked(g_hwnd, IDC_PIP) == BST_CHECKED;
     g_cfg.video.bitrateKbps = SelectedKbps();
+    g_cfg.audio.micEnabled = IsDlgButtonChecked(g_hwnd, IDC_MIC_ENABLE) == BST_CHECKED;
     SaveConfig(JoinPath(ExeDir(), L"config.ini"), g_cfg, err);
 }
 
@@ -525,6 +548,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 116, 178, 444, 200, IDC_MIC);
             mk(L"BUTTON", L"系统声音（电脑正在播放的音频）", BS_AUTOCHECKBOX, kLblX, 214, 500, 24,
                IDC_SYS_ENABLE);
+            mk(L"BUTTON", L"开麦", BS_PUSHBUTTON, 500, 212, 84, 28, IDC_MIC_TOGGLE);
 
             mk(L"BUTTON", L"推流", BS_GROUPBOX, 16, 268, 568, 164, 0);
             mk(L"STATIC", L"地址", SS_LEFT, kLblX, 298, 64, 22, 0);
@@ -664,6 +688,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return (LRESULT)::GetSysColorBrush(COLOR_BTNFACE);
         }
+        case WM_HOTKEY: {
+            if (wp == 1) ToggleMic();   // Ctrl+Alt+M
+            return 0;
+        }
         case WM_SETCURSOR: {
             if (LOWORD(lp) == HTCLIENT && ::GetDlgCtrlID((HWND)wp) == IDC_GITHUB) {
                 ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
@@ -684,7 +712,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
-            if (id == IDC_GITHUB && HIWORD(wp) == STN_CLICKED) {
+            if (id == IDC_MIC_TOGGLE && HIWORD(wp) == BN_CLICKED) {
+                ToggleMic();
+            } else if (id == IDC_GITHUB && HIWORD(wp) == STN_CLICKED) {
                 ::ShellExecuteW(nullptr, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
             } else if (id == IDC_MIC_ENABLE && HIWORD(wp) == BN_CLICKED) {
                 EnableWindow(GetDlgItem(hwnd, IDC_MIC),
@@ -775,6 +805,9 @@ int RunGui(HINSTANCE hInst, const std::wstring& autoUrl, const std::wstring& aut
 
     if (appIcon) ::SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)appIcon);
     if (appIconSm) ::SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)appIconSm);
+
+    // 全局热键：Ctrl+Alt+M 开麦/闭麦（老师全屏放 PPT 时不用切窗口）
+    ::RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
 
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);

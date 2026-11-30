@@ -1,4 +1,4 @@
-﻿#include "ss/config.h"
+#include "ss/config.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -161,6 +161,8 @@ ConfigLoadResult LoadConfig(const std::wstring& path) {
                 } else {
                     r.cfg.audio.sampleRate = v;
                 }
+            } else if (key == "mic_enabled") {
+                r.cfg.audio.micEnabled = (val == "1" || val == "true");
             }
         } else if (section == "stream") {
             if (key == "url") r.cfg.stream.url = val;
@@ -184,6 +186,7 @@ bool SaveConfig(const std::wstring& path, const AppConfig& cfg, std::wstring& er
     s += "\r\n[audio]\r\n";
     s += "bitrate_kbps=" + std::to_string(cfg.audio.bitrateKbps) + "\r\n";
     s += "sample_rate=" + std::to_string(cfg.audio.sampleRate) + "\r\n";
+    s += "mic_enabled=" + std::string(cfg.audio.micEnabled ? "1" : "0") + "\r\n";
     s += "\r\n[stream]\r\n";
     s += "url=" + cfg.stream.url + "\r\n";
     s += "key=" + cfg.stream.key + "\r\n";

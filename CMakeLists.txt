@@ -1,6 +1,6 @@
 ﻿cmake_minimum_required(VERSION 3.25)
 
-project(SimpleStreamer VERSION 0.5.3 LANGUAGES CXX C)
+project(SimpleStreamer VERSION 0.5.4 LANGUAGES CXX C)
 
 if(NOT MSVC)
     message(FATAL_ERROR "本项目仅支持 MSVC（Windows 10 1809+ / 11 x64）")
@@ -56,6 +56,7 @@ add_executable(SimpleStreamer WIN32
     src/capture/audio_wasapi.cpp
     src/capture/audio_mix.cpp
     src/capture/audio_silence.cpp
+    src/capture/audio_mic_slot.cpp
     src/media/compositor_d3d11.cpp
     src/media/cfr_pacer.cpp
     src/mux/amf0.cpp

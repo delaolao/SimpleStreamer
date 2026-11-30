@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -6,6 +6,7 @@
 #include "ss/icodec.h"
 #include "ss/istreamer.h"
 #include "ss/isource.h"
+#include "ss/audio_mic_slot.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
 
@@ -20,6 +21,7 @@
 #include <deque>
 #include <mutex>
 #include <thread>
+#include <chrono>
 #include <vector>
 
 namespace ss {
@@ -218,6 +220,7 @@ int RunSmoke(const SmokeOptions& opt) {
     auto SetState = [&](RunState s) {
         if (opt.onState) opt.onState(s);
     };
+    std::thread micTimer;   // 测试钩子线程，收尾时 join
     auto Fail = [&](ErrCode c, const std::wstring& d) {
         if (opt.onError) opt.onError(c, d);
     };
@@ -307,56 +310,60 @@ int RunSmoke(const SmokeOptions& opt) {
         }
 
         // ---- 麦克风（可选）----
-        // ---- 声音：麦克风 / 系统声音，可同时开启 ----
-        if (opt.useMic || opt.useSystemAudio) {
-            std::unique_ptr<IAudioSource> mic, sys;
-            if (opt.useMic) {
-                mic = CreateWasapiAudioSource();
-                if (mic) {
-                    mic->SetErrorSink([&](ErrCode c, const std::wstring& d) {
-                        SS_LOG_ERROR("mic error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
-                        Degrade(c, d);
-                    });
-                    if (FAILED(mic->Start(opt.micId))) {
-                        SS_LOG_ERROR("smoke: 麦克风启动失败");
-                        mic.reset();
-                    }
+        // ---- 声音：系统声音（常开）+ 麦克风（可随时开关）----
+        // 设计：音轨永远存在。麦克风是一个可开关的输入槽，闭麦时它输出静音，
+        // 但不中断音频流——否则服务端（如 Owncast 的 -map a:0）会直接转码失败。
+        std::unique_ptr<IAudioSource> base;
+        std::unique_ptr<MicSlot> micSlot;
+        MicSlot* micSlotRaw = nullptr;
+
+        if (opt.useSystemAudio) {
+            base = CreateWasapiAudioSource();
+            if (base) {
+                base->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                    SS_LOG_ERROR("loopback error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
+                    Degrade(c, d);
+                });
+                if (FAILED(base->Start(kLoopbackDeviceId))) {
+                    SS_LOG_ERROR("smoke: 系统声音启动失败");
+                    base.reset();
                 }
             }
-            if (opt.useSystemAudio) {
-                sys = CreateWasapiAudioSource();
-                if (sys) {
-                    sys->SetErrorSink([&](ErrCode c, const std::wstring& d) {
-                        SS_LOG_ERROR("loopback error %s: %s", W2U(ErrName(c)).c_str(),
-                                     W2U(d).c_str());
-                        Degrade(c, d);
-                    });
-                    if (FAILED(sys->Start(kLoopbackDeviceId))) {
-                        SS_LOG_ERROR("smoke: 系统声音启动失败");
-                        sys.reset();
-                    }
-                }
+        }
+
+        if (opt.useMic) {
+            micSlot = CreateMicSlot(opt.micId);
+            if (micSlot) {
+                micSlot->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                    // 麦克风打开失败不该中断推流：提示后继续，音轨保持静音
+                    SS_LOG_WARN("smoke: 麦克风不可用，推流继续（该路为静音）");
+                    Fail(c, d);
+                });
+                micSlot->Start(L"");   // 启动控制线程（不打开设备）
+                micSlot->SetEnabled(opt.micOnAtStart);
+                micSlotRaw = micSlot.get();
             }
-            bool needPump = false;
-            if (mic && sys) {
-                audio = CreateMixedAudioSource(std::move(mic), std::move(sys));
-                needPump = true;
-            } else if (mic) {
-                audio = std::move(mic);
-            } else if (sys) {
-                audio = std::move(sys);
+        }
+
+        // 两路都没有：补一条静音轨，保证音轨存在
+        if (!base && !micSlot && !opt.allowNoAudioTrack) {
+            base = CreateSilentAudioSource();
+            if (base) base->Start(L"");
+            SS_LOG_WARN("smoke: 没有可用的声音源，改用静音音轨（避免服务端转码失败）");
+        }
+        if (!base && !micSlot) SS_LOG_WARN("smoke: 按要求不发送音轨（--no-audio，仅诊断用）");
+
+        {
+            const bool needPump = (base && micSlot);
+            if (needPump) {
+                audio = CreateMixedAudioSource(std::move(base), std::move(micSlot));
+            } else if (base) {
+                audio = std::move(base);
+            } else if (micSlot) {
+                audio = std::move(micSlot);
             }
             if (audio && needPump) audio->Start(L"");
         }
-        // 兜底：一条静音轨。很多服务端（如 Owncast 默认配置）转码时强制映射音频轨，
-        // 纯视频会让它们的 ffmpeg 报 "Unable to map stream at a:0" 直接失败，
-        // 进而把推流者踢掉——客户端只看到 E302「推流中断」，很难查。
-        if (!audio && !opt.allowNoAudioTrack) {
-            audio = CreateSilentAudioSource();
-            if (audio) audio->Start(L"");
-            SS_LOG_WARN("smoke: 没有可用的声音源，改用静音音轨（避免服务端转码失败）");
-        }
-        if (!audio) SS_LOG_WARN("smoke: 按要求不发送音轨（--no-audio，仅诊断用）");
         // ---- 合成器 ----
         comp = CreateD3DCompositor();
         hr = comp->Init(dev.Get(), ctx.Get(), (u32)opt.width, (u32)opt.height, opt.pip);
@@ -539,6 +546,19 @@ int RunSmoke(const SmokeOptions& opt) {
         u64 perfN = 0;
         u64 lastPerfMs = ::GetTickCount64();
         u64 lastSendMs = ::GetTickCount64();
+        int micApplied = opt.micOnAtStart ? 1 : 0;
+        // 没有外部控制时用本地开关；--mic-toggle-at N 用于无头验证
+        std::atomic<int> localMic{opt.micOnAtStart ? 1 : 0};
+        std::atomic<int>* micReq = opt.micOn ? opt.micOn : &localMic;
+        if (opt.micToggleAtSec >= 0) {
+            const int at = opt.micToggleAtSec;
+            micTimer = std::thread([&localMic, at] {
+                std::this_thread::sleep_for(std::chrono::seconds(at));
+                localMic = 1;
+                SS_LOG_INFO("smoke: 测试钩子——第 %d 秒自动开麦", at);
+            });
+        }
+        double audioPeakWin = 0;
         u64 statSentBytes = 0;
         u64 lastStatMs = ::GetTickCount64();
 
@@ -643,15 +663,26 @@ int RunSmoke(const SmokeOptions& opt) {
             }
             if (perfNow - lastPerfMs >= 5000 && perfN > 0) {
                 SS_LOG_INFO(
-                    "perf: n=%llu get=%.2f/%.2f compose=%.2f submit+sink=%.2f/%.2f audio=%.2f "
+                    "perf: n=%llu get=%.2f/%.2f compose=%.2f submit+sink=%.2f/%.2f audio=%.2f peak=%.0fdB "
                     "(均/最大 ms)",
                     (unsigned long long)perfN, sumGet / (double)perfN, maxGet,
                     sumComp / (double)perfN, sumSub / (double)perfN, maxSub,
-                    sumAud / (double)perfN);
+                    sumAud / (double)perfN,
+                    audioPeakWin > 0 ? 20.0 * std::log10(audioPeakWin / 32768.0) : -999.0);
+                audioPeakWin = 0;
                 sumGet = sumComp = sumSub = sumAud = 0;
                 maxGet = maxSub = 0;
                 perfN = 0;
                 lastPerfMs = perfNow;
+            }
+
+            // 应用麦克风开关请求（GUI 按钮/热键改变时生效）
+            if (micSlotRaw && micReq) {
+                const int want = micReq->load(std::memory_order_relaxed);
+                if (want != micApplied) {
+                    micApplied = want;
+                    micSlotRaw->SetEnabled(want != 0);
+                }
             }
 
             // 每秒汇报一次真实指标
@@ -664,6 +695,7 @@ int RunSmoke(const SmokeOptions& opt) {
                 const u64 sentNow = sender.sentBytes.load();
                 st.kbps = (u32)((sentNow - statSentBytes) * 8 / 1000.0 / secs);
                 st.droppedTags = sender.droppedTags.load();
+                st.micState = micSlotRaw ? micSlotRaw->State() : -1;
                 statFrames = 0;
                 statSentBytes = sentNow;
                 lastStatMs = nowMs;
@@ -752,6 +784,7 @@ int RunSmoke(const SmokeOptions& opt) {
         if (audioThread.joinable()) audioThread.join();
     }
     SetState(RunState::Stopping);
+    if (micTimer.joinable()) micTimer.join();
     SS_LOG_INFO("teardown: 1/5 停发送线程");
     if (strm) {
         sender.Stop();

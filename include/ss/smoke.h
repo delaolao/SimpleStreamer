@@ -18,6 +18,7 @@ struct RunStats {
     u32 kbps = 0;          // 实际发送码率
     u64 droppedTags = 0;   // 拥塞丢弃的 tag 数
     u64 frames = 0;        // 累计编码帧数
+    int micState = -1;   // -1 未启用；0 关；1 打开中；2 开；3 失败
 };
 
 const wchar_t* RunStateText(RunState s);
@@ -47,6 +48,10 @@ struct SmokeOptions {
 
     // ---- GUI 用 ----
     std::atomic<bool>* cancel = nullptr;
+    // 麦克风开关（推流中可切换）：0 = 闭麦，1 = 开麦；为空表示不参与控制
+    std::atomic<int>* micOn = nullptr;
+    bool micOnAtStart = false;   // 启动时是否立即开麦
+    int micToggleAtSec = -1;     // 测试用：跑到第 N 秒自动开麦（-1 = 不自动）
     std::function<void(RunState)> onState;
     // 致命错误：推流已无法继续（桌面采集 / 编码器 / RTMP / 配置）
     std::function<void(ErrCode, const std::wstring&)> onError;

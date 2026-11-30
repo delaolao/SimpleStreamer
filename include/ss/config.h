@@ -16,6 +16,7 @@ struct VideoConfig {
 struct AudioConfig {
     int bitrateKbps = 128;      // 32..320
     int sampleRate = 48000;     // 固定 48000
+    bool micEnabled = false;    // 上次开播时麦克风是否勾选（记住老师的使用习惯）
 };
 
 struct StreamConfig {

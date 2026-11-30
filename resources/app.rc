@@ -1,4 +1,4 @@
-#pragma code_page(65001)
+﻿#pragma code_page(65001)
 // 应用资源：图标 + 版本信息
 // 图标分档：16/20/24/32 用无文字简化版（小尺寸下 DLEU 会糊成一团），40 以上用完整 logo。
 // VERSIONINFO 必须用资源 ID 1，否则资源管理器/任务管理器读不到版本信息。
@@ -9,8 +9,8 @@
 // CVT1100「资源重复: MANIFEST」。改由 CMakeLists 的 /MANIFESTINPUT 合并 app.manifest。
 
 1 VERSIONINFO
-    FILEVERSION     0,5,3,0
-    PRODUCTVERSION  0,5,3,0
+    FILEVERSION     0,5,4,0
+    PRODUCTVERSION  0,5,4,0
     FILEFLAGSMASK   0x3fL
     FILEFLAGS       0x0L
     FILEOS          0x40004L
@@ -23,12 +23,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "SimpleStreamer"
             VALUE "FileDescription",  "SimpleStreamer - Windows RTMP streaming client"
-            VALUE "FileVersion",      "0.5.3.0"
+            VALUE "FileVersion",      "0.5.4.0"
             VALUE "InternalName",     "SimpleStreamer"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "SimpleStreamer.exe"
             VALUE "ProductName",      "SimpleStreamer"
-            VALUE "ProductVersion",   "0.5.3.0"
+            VALUE "ProductVersion",   "0.5.4.0"
         END
     END
     BLOCK "VarFileInfo"
