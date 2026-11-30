@@ -59,6 +59,7 @@ add_executable(SimpleStreamer WIN32
     src/capture/audio_silence.cpp
     src/capture/audio_mic_slot.cpp
     src/media/compositor_d3d11.cpp
+    src/media/gpu_fence.cpp
     src/media/cfr_pacer.cpp
     src/mux/amf0.cpp
     src/mux/flv_muxer.cpp

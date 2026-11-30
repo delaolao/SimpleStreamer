@@ -628,7 +628,8 @@ int RunSmoke(const SmokeOptions& opt) {
                 ID3D11Texture2D* nv12 = nullptr;
                 const i64 t0 = QpcNow100ns();
                 hr = comp->Compose(lastDesktop.tex.Get(),
-                                   (opt.pip && haveCamera) ? lastCamera.tex.Get() : nullptr, &nv12);
+                                   (opt.pip && haveCamera) ? lastCamera.tex.Get() : nullptr, &nv12,
+                                   (opt.pip && haveCamera) ? lastCamera.fence.get() : nullptr);
                 const i64 t1 = QpcNow100ns();
                 if (SUCCEEDED(hr) && nv12) {
                     if (wantNv12 &&
@@ -769,12 +770,13 @@ int RunSmoke(const SmokeOptions& opt) {
         char line[320];
         std::snprintf(line, sizeof(line),
                       "frames=%llu expected=%lld empty=%llu desktop=%llu camera=%llu "
-                      "compose=%.2fms dump=%.2fms skipped=%lld",
+                      "compose=%.2fms dump=%.2fms skipped=%lld camdrop=%llu",
                       (unsigned long long)written, (long long)totalTicks,
                       (unsigned long long)emptyTicks,
                       (unsigned long long)(desktop ? desktop->FrameCount() : 0),
                       (unsigned long long)(camera ? camera->FrameCount() : 0), avgCompose,
-                      avgDump, (long long)pacer.SkippedTicks());
+                      avgDump, (long long)pacer.SkippedTicks(),
+                      (unsigned long long)(camera ? camera->SkippedFrames() : 0));
         SS_LOG_INFO("smoke: %s", line);
         SS_LOG_INFO("smoke: audio frames=%llu peak=%.1f dBFS",
                     (unsigned long long)audioFrames.load(),

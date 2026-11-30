@@ -1,4 +1,4 @@
-﻿#include "ss/icompositor.h"
+#include "ss/icompositor.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
 
@@ -103,7 +103,7 @@ public:
     }
 
     HRESULT Compose(ID3D11Texture2D* desktop, ID3D11Texture2D* camera,
-                    ID3D11Texture2D** outNv12) override {
+                    ID3D11Texture2D** outNv12, GpuFence* cameraFence) override {
         if (!desktop || !outNv12) return E_INVALIDARG;
         *outNv12 = nullptr;
         GpuGuard gpu;   // 立即上下文跨线程串行化
@@ -133,6 +133,9 @@ public:
             if (dst.left < 0) dst.left = 0;
             if (dst.top < 0) dst.top = 0;
             HRESULT hr2 = Blit(target, camera, cd.Width, cd.Height, m_slotCamera, dst);
+            // 到这里关于 camera 纹理的读取命令已经录制完，插一个 GPU 标记，
+            // 采集线程据此判断能否覆写这张纹理（避免画中画撕裂）
+            if (cameraFence) cameraFence->MarkUsed(m_ctx.Get());
             if (FAILED(hr2)) {
                 SS_LOG_WARN("compositor: PiP blit failed hr=%s", FormatHr(hr2).c_str());
             }

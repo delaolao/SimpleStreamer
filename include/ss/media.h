@@ -36,9 +36,26 @@ struct IFrameOwner {
 };
 
 // 一帧原始画面。纹理由源线程发布、管线线程消费，靠引用计数保活。
+// GPU 侧"这一帧还在被谁用"的信号。
+// 生产者（采集）创建，消费者（合成器）在读完该帧的命令之后 MarkUsed；
+// 生产者下次覆写同一张纹理前问 Ready()，没就绪就换一张，全忙则丢帧。
+class GpuFence {
+public:
+    virtual ~GpuFence() = default;
+    virtual void MarkUsed(ID3D11DeviceContext* ctx) = 0;
+    virtual bool Ready(ID3D11DeviceContext* ctx) = 0;
+    // "上膛"= 消费者确实用过这张纹理、标记还没被 GPU 越过。
+    // 被新帧顶掉、从没被读过的纹理始终是未上膛状态，可以立刻复用。
+    virtual bool Armed() const = 0;
+    virtual void Disarm() = 0;
+};
+
+std::shared_ptr<GpuFence> CreateGpuFence(ID3D11Device* dev);
+
 struct RawFrame {
     ComPtr<ID3D11Texture2D> tex;
     std::shared_ptr<IFrameOwner> owner;   // WGC: 持有 CaptureFrame 并在析构时 Close
+    std::shared_ptr<GpuFence> fence;      // 采集纹理的"在用"信号（合成器读完要 MarkUsed）
     i64  qpc100 = 0;                      // 采集侧时间（仅诊断，不用于 PTS）
     u32  width = 0;
     u32  height = 0;
@@ -48,6 +65,7 @@ struct RawFrame {
     void Reset() {
         tex.Reset();
         owner.reset();
+        fence.reset();
         qpc100 = 0;
         width = height = 0;
         format = DXGI_FORMAT_UNKNOWN;

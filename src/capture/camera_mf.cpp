@@ -1,4 +1,4 @@
-#include "ss/isource.h"
+﻿#include "ss/isource.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
 
@@ -33,6 +33,7 @@ public:
     const wchar_t* Name() const override { return L"MF 摄像头"; }
     void SetErrorSink(ErrorSink s) override { m_sink = std::move(s); }
     u64 FrameCount() const override { return m_frames.load(std::memory_order_relaxed); }
+    u64 SkippedFrames() const override { return m_skipped.load(std::memory_order_relaxed); }
 
     HRESULT AttachDevice(ID3D11Device* dev) override {
         if (!dev) return E_INVALIDARG;
@@ -178,9 +179,11 @@ public:
             d.Usage = D3D11_USAGE_DEFAULT;
             d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
             hr = m_device->CreateTexture2D(&d, nullptr, m_tex[i].ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr)) m_fence[i] = CreateGpuFence(m_device.Get());
             if (FAILED(hr)) {
                 d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 hr = m_device->CreateTexture2D(&d, nullptr, m_tex[i].ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr)) m_fence[i] = CreateGpuFence(m_device.Get());
             }
             if (FAILED(hr)) {
                 Report(ErrCode::E101, L"创建摄像头纹理失败");
@@ -263,13 +266,34 @@ private:
             DWORD len = 0;
             if (FAILED(buf->Lock(&data, nullptr, &len))) continue;
             if (data && len >= (size_t)m_stride * m_height * 3 / 2) {
+                // 选一张"GPU 已用完"的纹理：合成器读完会 MarkUsed，这里没就绪就换下一张；
+                // 三张都还在用就丢掉这一帧 —— 宁可少一帧，也不要在合成器读的时候覆写。
+                int slot = -1;
                 {
                     GpuGuard gpu;
-                    m_ctx->UpdateSubresource(m_tex[ring].Get(), 0, nullptr, data, m_stride,
-                                             m_stride * m_height);
+                    for (int k = 0; k < kTexCount; ++k) {
+                        const int c = (ring + k) % kTexCount;
+                        // 未上膛（从没被读）或 GPU 已越过标记 → 可复用
+                        if (!m_texUsed[c] || m_fence[c]->Ready(m_ctx.Get())) {
+                            slot = c;
+                            break;
+                        }
+                    }
+                    if (slot >= 0) {
+                        m_ctx->UpdateSubresource(m_tex[slot].Get(), 0, nullptr, data, m_stride,
+                                                 m_stride * m_height);
+                        m_texUsed[slot] = true;
+                        ring = (slot + 1) % kTexCount;
+                    }
+                }
+                if (slot < 0) {
+                    ++m_skipped;
+                    buf->Unlock();
+                    continue;
                 }
                 RawFrame f;
-                f.tex = m_tex[ring];
+                f.tex = m_tex[slot];
+                f.fence = m_fence[slot];
                 f.qpc100 = QpcNow100ns();
                 f.width = m_width;
                 f.height = m_height;
@@ -280,7 +304,6 @@ private:
                     m_pending = std::move(f);
                 }
                 m_frames.fetch_add(1, std::memory_order_relaxed);
-                ring = (ring + 1) % 3;
             }
             buf->Unlock();
         }
@@ -299,7 +322,12 @@ private:
     ComPtr<ID3D11Device> m_device;
     ComPtr<ID3D11DeviceContext> m_ctx;
     ComPtr<IMFSourceReader> m_reader;
-    ComPtr<ID3D11Texture2D> m_tex[3];
+    static constexpr int kTexCount = 3;
+    ComPtr<ID3D11Texture2D> m_tex[kTexCount];
+    std::shared_ptr<GpuFence> m_fence[kTexCount];
+    bool m_texUsed[kTexCount] = {false, false, false};
+    int m_lastSlot = -1;   // 最近一次交给合成器的纹理下标
+    std::atomic<u64> m_skipped{0};   // 因三张纹理都在用而丢掉的帧数
     std::thread m_thread;
     std::atomic<bool> m_run{false};
     std::atomic<u64> m_frames{0};

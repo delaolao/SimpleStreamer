@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 // 采集接口（§4.1–4.3）。实现可替换，语义不得变更。
 #include "ss/common.h"
 #include "ss/error.h"
@@ -26,6 +26,8 @@ public:
     virtual const wchar_t* Name() const = 0;
     // 诊断：源侧累计产出帧数
     virtual u64     FrameCount() const = 0;
+    // 因资源"在用"而丢掉的帧数（诊断用，默认 0）
+    virtual u64     SkippedFrames() const { return 0; }
 };
 
 class IDesktopSource : public IVideoSource {
