@@ -1,4 +1,4 @@
-// RTMP 发布客户端：握手 + AMF0 + Chunk 流 + connect/createStream/publish + 保活
+﻿// RTMP 发布客户端：握手 + AMF0 + Chunk 流 + connect/createStream/publish + 保活
 #include "ss/istreamer.h"
 #include "ss/log.h"
 #include "ss/url.h"
@@ -555,11 +555,21 @@ private:
                     st.type = hdr[6];
                 }
                 if (fmt == 0) {
-                    st.sid = (u32)hdr[8] | ((u32)hdr[9] << 8) | ((u32)hdr[10] << 16) |
-                             ((u32)hdr[11] << 24);
+                    // 11 字节消息头：ts(3) len(3) type(1) streamId(4 小端) = hdr[7..10]。
+                    // 旧代码读 hdr[8..11]：streamId 错位一个字节，且越过了 11 字节缓冲区。
+                    st.sid = (u32)hdr[7] | ((u32)hdr[8] << 8) | ((u32)hdr[9] << 16) |
+                             ((u32)hdr[10] << 24);
                     st.ts = t;
                     st.delta = t;
                     st.hasExtTs = (t == 0xFFFFFF);
+                    if (st.hasExtTs) {
+                        // 扩展时间戳：消息头后紧跟 4 字节（大端）
+                        u8 ext[4] = {};
+                        if (!m_transport.RecvFullTimeout(ext, 4, 2000)) return false;
+                        st.ts = ((u32)ext[0] << 24) | ((u32)ext[1] << 16) |
+                                ((u32)ext[2] << 8) | ext[3];
+                        st.delta = st.ts;
+                    }
                 } else {
                     st.delta = t;
                     st.ts += st.delta;
@@ -593,7 +603,10 @@ private:
                                ((u32)payload[2] << 8) | payload[3];
                 // 注意：只改"接收"方向。发送方向必须保持我们自己声明的 4096，
                 // 否则对端仍按 4096 解析，从第一个大消息起就会分块错位。
-                if (ns > 0) m_inChunkSize = ns & 0x7FFFFFFF;
+                // 规范要求 >0；个别实现会发 0，会让后续消息永远组装不出来
+                const u32 cs = ns & 0x7FFFFFFF;
+                if (cs >= 128 && cs <= 0x1000000) m_inChunkSize = cs;
+                else SS_LOG_WARN("rtmp: 忽略非法 SetChunkSize=%u", ns);
                 SS_LOG_INFO("rtmp: 服务器 SetChunkSize=%u（仅影响接收）", m_inChunkSize);
                 return ReadMessage(type, streamId, ts, payload, timeoutMs);
             }
@@ -653,7 +666,15 @@ private:
             // 以前只解 3 个，第 3 个拿到的是 null，流 ID 永远读不到，只能靠下面那句
             // "失败则默认 1" 侥幸工作——遇到分配非 1 的服务器，publish 就会发到错误的流上，
             // 表现为「connect 成功但永远收不到 Publish.Start」。
-            if (tx.kind != AmfValue::Number || (int)tx.num != (int)kTxCreateStream) return;
+            if (tx.kind != AmfValue::Number || (int)tx.num != (int)kTxCreateStream) {
+                // releaseStream / FCPublish 的 _result（txn 2/3）属于正常应答，不刷屏
+                if (tx.kind == AmfValue::Number) {
+                    const int n = (int)tx.num;
+                    if (n != (int)kTxReleaseStream && n != (int)kTxFcPublish)
+                        SS_LOG_WARN("rtmp: 收到未知事务的 _result txn=%d", n);
+                }
+                return;
+            }
             for (int i = 0; i < 4 && off < payload.size(); ++i) {
                 if (!Amf0Decode(payload.data(), payload.size(), off, arg, 0)) break;
                 if (arg.kind == AmfValue::Number) {

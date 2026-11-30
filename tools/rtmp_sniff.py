@@ -150,14 +150,19 @@ def main():
             if t == 20:
                 # AMF0 命令
                 try:
-                    name = payload[3:3 + struct.unpack(">H", payload[1:3])[0]].decode()
+                    nlen = struct.unpack(">H", payload[1:3])[0]
+                    name = payload[3:3 + nlen].decode()
+                    # 命令名之后就是一个 AMF0 number 事务号：必须原样回显
+                    # 字符串结束于 3+nlen；紧跟 0x00（number 类型）+ 8 字节，故从 +1 开始
+                    txid = struct.unpack(">d", payload[4 + nlen:12 + nlen])[0]
                 except Exception:
                     name = "?"
+                    txid = 0
                 print(f"[{time.time()-t0:6.2f}s] AMF0 命令: {name} (len={len(payload)})", flush=True)
                 if name == "connect":
                     send_msg(conn, 2, 5, 0, struct.pack(">I", 2500000))          # Window Ack
                     send_msg(conn, 2, 6, 0, struct.pack(">IB", 2500000, 2))      # Peer BW
-                    body = amf_str("_result") + amf_num(1)
+                    body = amf_str("_result") + amf_num(txid)
                     body += amf_obj([("fmsVer", amf_str("FMS/3,0,1,123")),
                                      ("capabilities", amf_num(31))])
                     body += amf_obj([("level", amf_str("status")),
@@ -166,10 +171,10 @@ def main():
                     send_msg(conn, 3, 20, 0, body)
                 elif name in ("releaseStream", "FCPublish", "FCUnpublish", "deleteStream"):
                     # FMS 发布序列里的前置命令：回一个 _result 即可（不校验内容）
-                    body = amf_str("_result") + amf_num(2) + amf_null() + amf_null()
+                    body = amf_str("_result") + amf_num(txid) + amf_null() + amf_null()
                     send_msg(conn, 3, 20, 0, body)
                 elif name == "createStream":
-                    body = amf_str("_result") + amf_num(2) + amf_null() + amf_num(1)
+                    body = amf_str("_result") + amf_num(txid) + amf_null() + amf_num(1)
                     send_msg(conn, 3, 20, 0, body)
                 elif name == "publish":
                     body = amf_str("onStatus") + amf_num(0) + amf_null()

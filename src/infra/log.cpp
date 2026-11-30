@@ -1,4 +1,4 @@
-#include "ss/log.h"
+﻿#include "ss/log.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -76,6 +76,23 @@ void Logger::RollLocked() {
 void Logger::SetLevel(LogLevel lv) {
     std::lock_guard<std::mutex> lk(m_mu);
     m_level = lv;
+}
+
+// 把 URL 末尾的流名、以及显式密钥登记为敏感串。
+// 生产路径必须在任何涉及 URL 的日志之前调用，否则密钥会原样落盘。
+void RegisterUrlSecrets(const std::string& url, const std::string& key) {
+    auto& lg = Logger::Get();
+    if (!key.empty()) lg.AddSecret(key);
+    if (url.empty()) return;
+    std::string path = url;
+    const size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path.resize(q);
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos || slash + 1 >= path.size()) return;
+    const std::string tail = path.substr(slash + 1);
+    // "rtmp://host:1935" 这种没有流名；只登记看起来像流名的段
+    if (tail.find(':') == std::string::npos && tail.find('/') == std::string::npos)
+        lg.AddSecret(tail);
 }
 
 void Logger::AddSecret(const std::string& secret) {

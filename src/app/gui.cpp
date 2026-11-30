@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/gui.h"
 
 #include "ss/config.h"
@@ -418,6 +418,7 @@ void StartStream(HWND hwnd) {
         return;
     }
     RtmpTarget t = ParseRtmpTarget(W2U(url), W2U(key));
+    RegisterUrlSecrets(W2U(url), W2U(key));   // 先脱敏再打印 URL
     SS_LOG_INFO("gui: url=%s 解析 ok=%d", W2U(url).c_str(), t.ok ? 1 : 0);
     if (!t.ok) {
         MessageBoxW(hwnd, (L"推流地址无效：" + U2W(t.error)).c_str(), L"地址错误",
@@ -497,12 +498,9 @@ void StopStream(bool wait) {
     if (!g_running) return;
     g_cancel = true;
     SetStatus(L"正在停止…");
-    if (g_worker.joinable()) {
-        if (wait)
-            g_worker.join();
-        else
-            g_worker.detach();
-    }
+    // 不 detach：detach 后旧管线仍在跑，与下一轮共用设备会互相踩；
+    // 交给 worker 自己收尾，WM_APP_DONE 里按 epoch 校验后再 join。
+    (void)wait;
     g_running = false;
 }
 

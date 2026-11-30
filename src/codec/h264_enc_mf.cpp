@@ -1,4 +1,4 @@
-﻿// MF H.264 编码器封装：异步 MFT，独立线程跑事件循环
+// MF H.264 编码器封装：异步 MFT，独立线程跑事件循环
 #include "ss/icodec.h"
 #include "ss/gpu.h"
 #include "ss/log.h"
@@ -235,7 +235,12 @@ private:
             CoTaskMemFree(acts);
         }
 
+        // 硬件异常时的逃生开关：README 与错误提示都提到它，必须真的生效
+        wchar_t swFlag[8] = {};
+        const bool forceSw = ::GetEnvironmentVariableW(L"SS_FORCE_SW_ENCODER", swFlag, 8) > 0;
+        if (forceSw && !hw.empty()) SS_LOG_INFO("h264: SS_FORCE_SW_ENCODER=1，跳过硬件编码器");
         for (auto& c : hw) {
+            if (forceSw) break;
             SS_LOG_INFO("h264: 尝试硬件编码器 %s", W2U(c.second).c_str());
             if (SUCCEEDED(TryActivate(c.first.Get(), c.second))) return S_OK;
         }
@@ -410,6 +415,7 @@ private:
     }
 
     bool ReadBack(ID3D11Texture2D* tex, std::vector<u8>& out) {
+        GpuGuard gpu;   // 立即上下文跨线程互斥（软件路径才会走到这里）
         m_ctx->CopyResource(m_staging.Get(), tex);
         D3D11_MAPPED_SUBRESOURCE m{};
         if (FAILED(m_ctx->Map(m_staging.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;

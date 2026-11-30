@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -72,6 +72,7 @@ bool CreateDevice(ComPtr<ID3D11Device>& dev, ComPtr<ID3D11DeviceContext>& ctx) {
 
 bool DumpNv12(ID3D11DeviceContext* ctx, ID3D11Texture2D* nv12, ID3D11Texture2D* staging,
               FileWriter& out, u32 w, u32 h, std::vector<u8>& scratch) {
+    GpuGuard gpu;   // 立即上下文跨线程互斥：摄像头线程也在用同一个上下文
     ctx->CopyResource(staging, nv12);
     D3D11_MAPPED_SUBRESOURCE m{};
     if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &m))) return false;
@@ -216,6 +217,7 @@ const wchar_t* RunStateText(RunState s) {
 static std::mutex g_gpuLock;
 
 int RunSmoke(const SmokeOptions& opt) {
+    RegisterUrlSecrets(opt.rtmpUrl, opt.rtmpKey);   // 先脱敏，再写任何日志
     SetGpuLock(&g_gpuLock);
     auto SetState = [&](RunState s) {
         if (opt.onState) opt.onState(s);
@@ -337,7 +339,7 @@ int RunSmoke(const SmokeOptions& opt) {
                 micSlot->SetErrorSink([&](ErrCode c, const std::wstring& d) {
                     // 麦克风打开失败不该中断推流：提示后继续，音轨保持静音
                     SS_LOG_WARN("smoke: 麦克风不可用，推流继续（该路为静音）");
-                    Fail(c, d);
+                    Degrade(c, d);   // 降级：推流继续，只在状态栏提示
                 });
                 micSlot->Start(L"");   // 启动控制线程（不打开设备）
                 micSlot->SetEnabled(opt.micOnAtStart);
@@ -458,8 +460,8 @@ int RunSmoke(const SmokeOptions& opt) {
                 SinkTag(mux->VideoTag(cfg));
                 videoCfgWritten = true;
             }
-            SinkTag(mux->Metadata());
             mux->SetBitrateHint((u32)opt.videoKbps, (u32)(aenc ? opt.audioKbps : 0));
+            SinkTag(mux->Metadata());   // 必须在设置码率之后
             if (aenc && !asc.empty()) {
                 EncodedPacket cfg;
                 cfg.isConfig = true;

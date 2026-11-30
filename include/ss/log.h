@@ -22,6 +22,7 @@ public:
 
     // 注册/清除需要脱敏的密钥（UTF-8）。重复注册同一密钥无副作用。
     void AddSecret(const std::string& secret);
+
     void ClearSecrets();
 
     // printf 风格（UTF-8 输入）
@@ -50,6 +51,9 @@ private:
     bool m_echo = false;
     std::vector<std::string> m_secrets;
 };
+
+// 生产路径入口调用：把 URL 流名与密钥登记为敏感串（日志自动打码）
+void RegisterUrlSecrets(const std::string& url, const std::string& key);
 
 }  // namespace ss
 

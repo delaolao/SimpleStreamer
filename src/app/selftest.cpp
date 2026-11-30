@@ -311,6 +311,21 @@ void TestLogFile(Runner& r, const std::wstring& root) {
     r.Check(body.find("SE***23") != std::string::npos, "落盘内容含掩码");
     r.Check(body.find("[W]") != std::string::npos, "包含 WARN 级别标记");
 
+    // P0 回归：生产路径用 RegisterUrlSecrets 注册后，URL 里的流名/密钥必须全部打码
+    {
+        Logger& l2 = Logger::Get();
+        l2.Init(dir, LogLevel::Info);
+        l2.ClearSecrets();
+        RegisterUrlSecrets("rtmp://a.com/live/DEEPKEY999", "");
+        l2.Write(LogLevel::Info, "connect url=%s done", "rtmp://a.com/live/DEEPKEY999");
+        l2.Shutdown();
+        std::string b2;
+        ReadAll(JoinPath(dir, L"app.log"), b2);
+        r.Check(b2.find("DEEPKEY999") == std::string::npos,
+                "URL 里的流名被自动打码（RegisterUrlSecrets）");
+        r.Check(b2.find("***") != std::string::npos, "URL 打码后仍保留掩码标记");
+    }
+
     // 滚动：写超过 5 MB 后应产生 app.log.1
     const std::wstring dir2 = MakeCaseDir(root, L"roll");
     lg.Init(dir2, LogLevel::Info);

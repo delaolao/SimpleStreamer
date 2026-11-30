@@ -109,7 +109,14 @@ public:
     }
 
     HRESULT Start(const std::wstring& deviceId) override {
-        Stop();
+        Stop();   // 清掉上一次的残留（Stop 会把 m_stopping 置真）
+        {
+            // 关键：复位停止标志。否则本次启动后 Read() 会立刻返回 0，
+            // 表现为"设备打开成功但一点声音都没有"（所有音源全静音）。
+            std::lock_guard<std::mutex> lk(m_stateMu);
+            m_stopping = false;
+            m_readers = 0;
+        }
         HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                       IID_PPV_ARGS(m_enum.GetAddressOf()));
         if (FAILED(hr)) return hr;
@@ -184,13 +191,20 @@ public:
         // 直接 CloseHandle + Reset(m_cap) 会让它等在已关闭（甚至被复用的）句柄上，
         // 随后解引用空指针 —— 实测表现为崩溃 0xC0000005。
         // 正确做法：置停止标志 → 唤醒等待 → 等所有 Read 退出 → 再释放。
+        bool drained = true;
         {
             std::unique_lock<std::mutex> lk(m_stateMu);
             if (m_stopping) return;
             m_stopping = true;
             if (m_readers > 0 && m_event) ::SetEvent(m_event);
-            m_stateCv.wait_for(lk, std::chrono::milliseconds(500),
-                               [this] { return m_readers == 0; });
+            drained = m_stateCv.wait_for(lk, std::chrono::milliseconds(2000),
+                                         [this] { return m_readers == 0; });
+        }
+        if (!drained) {
+            // 读者 2 秒还没退出来：绝不能释放句柄/接口，否则就是访问违例。
+            // 宁可把这一份设备对象泄漏掉（进程退出时由系统回收），也不要崩。
+            SS_LOG_ERROR("audio: 停止时仍有读者未退出，跳过资源释放以避免崩溃");
+            return;
         }
         if (m_client) {
             m_client->Stop();
@@ -311,7 +325,7 @@ private:
     std::mutex m_stateMu;
     std::condition_variable m_stateCv;
     int m_readers = 0;
-    bool m_stopping = false;
+    std::atomic<bool> m_stopping{false};
     ComPtr<IAudioCaptureClient> m_cap;
     WAVEFORMATEX* m_mix = nullptr;
     HANDLE m_event = nullptr;

@@ -1,4 +1,4 @@
-﻿"""FLV 结构检查器（L1 断言用，不依赖 ffmpeg）。
+"""FLV 结构检查器（L1 断言用，不依赖 ffmpeg）。
 
 用法: python flv_inspect.py <file.flv> [--tags N]
 退出码: 0 = 结构符合预期；1 = 不符合
@@ -150,7 +150,13 @@ def main():
         for x in problems:
             print("FAIL:", x)
         return 1
-    print(f"PASS: 视频 {len(vtags)} 帧, 音频 {len(atags)} 帧, 脚本 {len(script)}")
+    # 只统计真正的音频帧：AAC sequence header（af 00）不算帧。
+    # 之前只要求"存在音频 tag"，单独一个序列头就能 PASS，掩盖了"音频 0 帧"。
+    real_audio = [t for t in atags if len(t[3]) > 1 and t[3][1] != 0]
+    if atags and not real_audio:
+        print(f"FAIL: 有音频序列头但没有任何音频帧（{len(atags)} 个 tag 全是 config）")
+        return 1
+    print(f"PASS: 视频 {len(vtags)} 帧, 音频 {len(real_audio)} 帧, 脚本 {len(script)}")
     return 0
 
 
