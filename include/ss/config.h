@@ -9,7 +9,7 @@ struct VideoConfig {
     int  width = 1280;
     int  height = 720;
     int  fps = 30;              // 仅 15 / 30
-    int  bitrateKbps = 1200;    // 500..20000，默认按 1.1 Mbps 链路的实测结论定
+    int  bitrateKbps = 2500;    // 500..20000；按服务端 720p 档(1308k)反推，源需约 2 倍
     bool pipEnabled = true;
 };
 

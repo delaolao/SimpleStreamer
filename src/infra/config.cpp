@@ -1,4 +1,4 @@
-#include "ss/config.h"
+﻿#include "ss/config.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -133,8 +133,8 @@ ConfigLoadResult LoadConfig(const std::wstring& path) {
             } else if (key == "bitrate_kbps") {
                 int v = 0;
                 if (!ParseInt(val, v) || v < 500 || v > 20000) {
-                    r.cfg.video.bitrateKbps = 1200;
-                    warn("video.bitrate_kbps 超出 500..20000，使用 1200");
+                    r.cfg.video.bitrateKbps = 2500;
+                    warn("video.bitrate_kbps 超出 500..20000，使用 2500");
                 } else {
                     r.cfg.video.bitrateKbps = v;
                 }

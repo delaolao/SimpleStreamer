@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/gui.h"
 
 #include "ss/config.h"
@@ -269,10 +269,13 @@ struct QualityPreset {
     const wchar_t* label;
     int kbps;
 };
+// 码率档位按"服务端 ABR 输出"反推：服务端 720p 档输出约 1308 kbps，
+// 源码率需要约为它的 1.5–2 倍，否则等于压两遍，画质明显下降。
+// （2026-12-01 服务端切到三档：1080p/2600k、720p/1500k、480p/700k）
 const QualityPreset kQuality[] = {
-    {L"流畅（800 kbps，上行 1 Mbps 以下）", 800},
-    {L"标准（1200 kbps，推荐）", 1200},
-    {L"高清（1500 kbps，上行 2 Mbps 以上）", 1500},
+    {L"流畅（1500 kbps，上行 2 Mbps 以上）", 1500},
+    {L"标准（2500 kbps，推荐，上行 4 Mbps 以上）", 2500},
+    {L"高清（3500 kbps，上行 6 Mbps 以上）", 3500},
 };
 constexpr int kQualityCount = (int)(sizeof(kQuality) / sizeof(kQuality[0]));
 
@@ -301,11 +304,11 @@ void FillQuality() {
 
 int SelectedKbps() {
     HWND q = GetDlgItem(g_hwnd, IDC_QUALITY);
-    if (!q) return 1200;
+    if (!q) return 2500;
     const int sel = (int)SendMessageW(q, CB_GETCURSEL, 0, 0);
-    if (sel < 0) return 1200;
+    if (sel < 0) return 2500;
     const int idx = (int)SendMessageW(q, CB_GETITEMDATA, sel, 0);
-    if (idx < 0 || idx >= kQualityCount) return 1200;
+    if (idx < 0 || idx >= kQualityCount) return 2500;
     return kQuality[idx].kbps;
 }
 

@@ -169,7 +169,7 @@ void TestConfig(Runner& r, const std::wstring& root) {
     {  // 1 缺失文件
         ConfigLoadResult c = LoadConfig(JoinPath(dir, L"not_exist.ini"));
         r.Check(c.ok && !c.fileExisted && c.cfg.video.width == 1280 && c.cfg.video.fps == 30 &&
-                    c.cfg.video.pipEnabled && c.cfg.video.bitrateKbps == 1200,
+        c.cfg.video.pipEnabled && c.cfg.video.bitrateKbps == 2500,
                 "文件不存在 -> 全默认值");
     }
     {  // 2 fps=24
@@ -188,8 +188,8 @@ void TestConfig(Runner& r, const std::wstring& root) {
     }
     {  // 5 bitrate=0
         ConfigLoadResult c = load("[video]\nbitrate_kbps=0\n");
-        r.Check(c.ok && c.cfg.video.bitrateKbps == 1200 && HasWarning(c, WarnCode::W006),
-                "bitrate_kbps=0 -> 1200 + W006");
+    r.Check(c.ok && c.cfg.video.bitrateKbps == 2500 && HasWarning(c, WarnCode::W006),
+            "bitrate_kbps=0 -> 2500 + W006");
     }
     {  // 6 未知键
         ConfigLoadResult c = load("[video]\nfoo=bar\n");
