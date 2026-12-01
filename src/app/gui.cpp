@@ -39,6 +39,7 @@ constexpr int IDC_SYS_ENABLE = 1011;
 constexpr int IDC_QUALITY = 1012;
 constexpr int IDC_GITHUB = 1013;
 constexpr int IDC_MIC_TOGGLE = 1014;
+constexpr int IDC_RESOLUTION = 1015;
 
 // 链接样式（comctl32 v6 才有 SysLink，本程序无清单，改用静态文本自己画）
 HFONT g_linkFont = nullptr;
@@ -242,6 +243,7 @@ void RefreshStatus() {
 
 void EnableInputs(bool on) {
     for (int id : {IDC_MONITOR, IDC_CAMERA, IDC_PIP, IDC_MIC, IDC_MIC_ENABLE, IDC_SYS_ENABLE,
+                   IDC_RESOLUTION,
                    IDC_URL, IDC_KEY, IDC_QUALITY, IDC_START}) {
         EnableWindow(GetDlgItem(g_hwnd, id), on);
     }
@@ -269,21 +271,34 @@ struct QualityPreset {
     const wchar_t* label;
     int kbps;
 };
-// 码率档位按"服务端 ABR 输出"反推：服务端 720p 档输出约 1308 kbps，
-// 源码率需要约为它的 1.5–2 倍，否则等于压两遍，画质明显下降。
-// （2026-12-01 服务端切到三档：1080p/2600k、720p/1500k、480p/700k）
-const QualityPreset kQuality[] = {
+bool Is1080();   // 前置声明（CurQuality 用到）
+// 码率档位按"服务端 ABR 输出"反推：源码率需要约为目标档输出的 1.5–2 倍，
+// 否则等于压两遍，画质明显下降。（服务端 2026-12-01 起输出三档：
+// 1080p/2608k、720p/1308k、480p/508k）
+const QualityPreset kQ720[] = {
     {L"流畅（1500 kbps，上行 2 Mbps 以上）", 1500},
     {L"标准（2500 kbps，推荐，上行 4 Mbps 以上）", 2500},
     {L"高清（3500 kbps，上行 6 Mbps 以上）", 3500},
 };
-constexpr int kQualityCount = (int)(sizeof(kQuality) / sizeof(kQuality[0]));
+const QualityPreset kQ1080[] = {
+    {L"流畅（3000 kbps，上行 5 Mbps 以上）", 3000},
+    {L"标准（4500 kbps，推荐，上行 8 Mbps 以上）", 4500},
+    {L"高清（6000 kbps，上行 12 Mbps 以上）", 6000},
+};
 
-int QualityIndexFor(int kbps) {
-    int best = 1;
+// 当前分辨率下可用的档位表（1080p 的 1080p 档输出是 2608k，源需更高）
+const QualityPreset* CurQuality(int& count) {
+    const bool is1080 = Is1080();
+    count = is1080 ? (int)(sizeof(kQ1080) / sizeof(kQ1080[0]))
+                   : (int)(sizeof(kQ720) / sizeof(kQ720[0]));
+    return is1080 ? kQ1080 : kQ720;
+}
+
+int QualityIndexFor(int kbps, const QualityPreset* q, int n) {
+    int best = n > 1 ? 1 : 0;
     int bestDiff = 1 << 30;
-    for (int i = 0; i < kQualityCount; ++i) {
-        const int d = kQuality[i].kbps > kbps ? kQuality[i].kbps - kbps : kbps - kQuality[i].kbps;
+    for (int i = 0; i < n; ++i) {
+        const int d = q[i].kbps > kbps ? q[i].kbps - kbps : kbps - q[i].kbps;
         if (d < bestDiff) {
             bestDiff = d;
             best = i;
@@ -292,24 +307,52 @@ int QualityIndexFor(int kbps) {
     return best;
 }
 
-void FillQuality() {
+// 分辨率：720p（默认，上行压力小）/ 1080p（更清晰，码率档位自动上调）
+bool Is1080() {
+    HWND r = GetDlgItem(g_hwnd, IDC_RESOLUTION);
+    if (!r) return false;
+    const int sel = (int)SendMessageW(r, CB_GETCURSEL, 0, 0);
+    const int idx = sel >= 0 ? (int)SendMessageW(r, CB_GETITEMDATA, sel, 0) : 0;
+    return idx == 1;
+}
+
+void FillResolution() {
+    HWND r = GetDlgItem(g_hwnd, IDC_RESOLUTION);
+    if (!r) return;
+    SendMessageW(r, CB_RESETCONTENT, 0, 0);
+    int i0 = (int)SendMessageW(r, CB_ADDSTRING, 0, (LPARAM)L"1280×720");
+    SendMessageW(r, CB_SETITEMDATA, i0, (LPARAM)0);
+    int i1 = (int)SendMessageW(r, CB_ADDSTRING, 0, (LPARAM)L"1920×1080");
+    SendMessageW(r, CB_SETITEMDATA, i1, (LPARAM)1);
+    const bool is1080 = g_cfg.video.width >= 1920 || g_cfg.video.height >= 1080;
+    SendMessageW(r, CB_SETCURSEL, is1080 ? i1 : i0, 0);
+}
+
+void FillQuality(int keepIndex = -1) {
     HWND q = GetDlgItem(g_hwnd, IDC_QUALITY);
+    if (!q) return;
+    int n = 0;
+    const QualityPreset* tbl = CurQuality(n);
     SendMessageW(q, CB_RESETCONTENT, 0, 0);
-    for (int i = 0; i < kQualityCount; ++i) {
-        const int idx = (int)SendMessageW(q, CB_ADDSTRING, 0, (LPARAM)kQuality[i].label);
+    for (int i = 0; i < n; ++i) {
+        const int idx = (int)SendMessageW(q, CB_ADDSTRING, 0, (LPARAM)tbl[i].label);
         SendMessageW(q, CB_SETITEMDATA, idx, (LPARAM)i);
     }
-    SendMessageW(q, CB_SETCURSEL, QualityIndexFor(g_cfg.video.bitrateKbps), 0);
+    const int sel = keepIndex >= 0 ? keepIndex
+                                   : QualityIndexFor(g_cfg.video.bitrateKbps, tbl, n);
+    SendMessageW(q, CB_SETCURSEL, sel, 0);
 }
 
 int SelectedKbps() {
     HWND q = GetDlgItem(g_hwnd, IDC_QUALITY);
-    if (!q) return 2500;
+    int n = 0;
+    const QualityPreset* tbl = CurQuality(n);
+    if (!q) return tbl[n > 1 ? 1 : 0].kbps;
     const int sel = (int)SendMessageW(q, CB_GETCURSEL, 0, 0);
-    if (sel < 0) return 2500;
+    if (sel < 0) return tbl[n > 1 ? 1 : 0].kbps;
     const int idx = (int)SendMessageW(q, CB_GETITEMDATA, sel, 0);
-    if (idx < 0 || idx >= kQualityCount) return 2500;
-    return kQuality[idx].kbps;
+    if (idx < 0 || idx >= n) return tbl[n > 1 ? 1 : 0].kbps;
+    return tbl[idx].kbps;
 }
 
 void FillCombos() {
@@ -462,6 +505,9 @@ void StartStream(HWND hwnd) {
 
     opt.videoKbps = SelectedKbps();
     opt.audioKbps = g_cfg.audio.bitrateKbps;
+    // 分辨率由界面选择（720p / 1080p），同时写回配置
+    g_cfg.video.width = Is1080() ? 1920 : 1280;
+    g_cfg.video.height = Is1080() ? 1080 : 720;
     opt.width = g_cfg.video.width;
     opt.height = g_cfg.video.height;
     opt.fps = g_cfg.video.fps;
@@ -513,6 +559,8 @@ void SaveCfgNow() {
     g_cfg.stream.key = W2U(Trim(GetText(IDC_KEY)));
     g_cfg.video.pipEnabled = IsDlgButtonChecked(g_hwnd, IDC_PIP) == BST_CHECKED;
     g_cfg.video.bitrateKbps = SelectedKbps();
+    g_cfg.video.width = Is1080() ? 1920 : 1280;
+    g_cfg.video.height = Is1080() ? 1080 : 720;
     g_cfg.audio.micEnabled = IsDlgButtonChecked(g_hwnd, IDC_MIC_ENABLE) == BST_CHECKED;
     SaveConfig(JoinPath(ExeDir(), L"config.ini"), g_cfg, err);
 }
@@ -552,6 +600,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             mk(L"STATIC", L"摄像头", SS_LEFT, kLblX, 78, 64, 22, 0);
             mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, kColX, 76, kColW, 200, IDC_CAMERA);
             mk(L"BUTTON", L"画中画（右下角）", BS_AUTOCHECKBOX, kColX, 108, 260, 24, IDC_PIP);
+            mk(L"STATIC", L"分辨率", SS_LEFT, 384, 110, 56, 22, 0);
+            mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 442, 108, 118, 160,
+               IDC_RESOLUTION);
             CheckDlgButton(hwnd, IDC_PIP, g_cfg.video.pipEnabled ? BST_CHECKED : BST_UNCHECKED);
 
             g_groupBoxes.push_back(mk(L"BUTTON", L"声音（可同时勾选，两路会混音）", BS_GROUPBOX, 16, 152, 568, 108, 0));
@@ -582,6 +633,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HWND link = mk(L"STATIC", L"GitHub 仓库", SS_NOTIFY | SS_CENTERIMAGE,
                          486, 446, 106, 22, IDC_GITHUB);
             if (link && g_linkFont) SendMessageW(link, WM_SETFONT, (WPARAM)g_linkFont, TRUE);
+            FillResolution();
             FillQuality();
             EnumerateAsync(hwnd);
             return 0;
@@ -729,6 +781,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == IDC_MIC_TOGGLE && HIWORD(wp) == BN_CLICKED) {
                 ToggleMic();
+            } else if (id == IDC_RESOLUTION && HIWORD(wp) == CBN_SELCHANGE) {
+                // 切分辨率时保持"流畅/标准/高清"同一档，只换对应码率
+                HWND q = GetDlgItem(hwnd, IDC_QUALITY);
+                const int keep = q ? (int)SendMessageW(q, CB_GETCURSEL, 0, 0) : -1;
+                FillQuality(keep);
             } else if (id == IDC_GITHUB && HIWORD(wp) == STN_CLICKED) {
                 ::ShellExecuteW(nullptr, L"open", kRepoUrl, nullptr, nullptr, SW_SHOWNORMAL);
             } else if (id == IDC_MIC_ENABLE && HIWORD(wp) == BN_CLICKED) {
