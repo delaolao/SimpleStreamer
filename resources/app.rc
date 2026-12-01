@@ -9,8 +9,8 @@
 // CVT1100「资源重复: MANIFEST」。改由 CMakeLists 的 /MANIFESTINPUT 合并 app.manifest。
 
 1 VERSIONINFO
-    FILEVERSION     0,6,3,0
-    PRODUCTVERSION  0,6,3,0
+    FILEVERSION     0,6,4,0
+    PRODUCTVERSION  0,6,4,0
     FILEFLAGSMASK   0x3fL
     FILEFLAGS       0x0L
     FILEOS          0x40004L
@@ -23,12 +23,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "SimpleStreamer"
             VALUE "FileDescription",  "SimpleStreamer - Windows RTMP streaming client"
-            VALUE "FileVersion",      "0.6.3.0"
+            VALUE "FileVersion",      "0.6.4.0"
             VALUE "InternalName",     "SimpleStreamer"
             VALUE "LegalCopyright",   "MIT License"
             VALUE "OriginalFilename", "SimpleStreamer.exe"
             VALUE "ProductName",      "SimpleStreamer"
-            VALUE "ProductVersion",   "0.6.3.0"
+            VALUE "ProductVersion",   "0.6.4.0"
         END
     END
     BLOCK "VarFileInfo"
