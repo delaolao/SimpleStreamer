@@ -242,6 +242,7 @@ int RunSmoke(const SmokeOptions& opt) {
     }
 
     int rc = 1;
+    bool skipMfShutdown = false;   // 采集线程被放弃时不能调 MFShutdown
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     std::unique_ptr<IDesktopSource> desktop;
@@ -360,15 +361,34 @@ int RunSmoke(const SmokeOptions& opt) {
         if (!base && !micSlot) SS_LOG_WARN("smoke: 按要求不发送音轨（--no-audio，仅诊断用）");
 
         {
-            const bool needPump = (base && micSlot);
-            if (needPump) {
+            // 关键：即使只有一路音源，也套一层混音器（另一路补"静音源"）。
+            // 混音器按墙钟产出，而 WASAPI 回环在播放设备空闲时不产生数据包。
+            // 之前系统声音作为唯一音源时，空闲期间一个 AAC 帧都不出，音频时间线被压缩，
+            // 实测 7 秒推流只有 4.8 秒音频（首个 tag 0ms、最后 4778ms）→ 音画不同步。
+            auto MakeSilence = []() -> std::unique_ptr<IAudioSource> {
+                auto s = CreateSilentAudioSource();
+                if (s && FAILED(s->Start(L""))) s.reset();
+                return s;
+            };
+
+            if (base && micSlot) {
                 audio = CreateMixedAudioSource(std::move(base), std::move(micSlot));
+                if (audio) audio->Start(L"");
             } else if (base) {
-                audio = std::move(base);
+                if (auto sil = MakeSilence()) {
+                    audio = CreateMixedAudioSource(std::move(base), std::move(sil));
+                    if (audio) audio->Start(L"");
+                } else {
+                    audio = std::move(base);
+                }
             } else if (micSlot) {
-                audio = std::move(micSlot);
+                if (auto sil = MakeSilence()) {
+                    audio = CreateMixedAudioSource(std::move(micSlot), std::move(sil));
+                    if (audio) audio->Start(L"");
+                } else {
+                    audio = std::move(micSlot);
+                }
             }
-            if (audio && needPump) audio->Start(L"");
         }
         // ---- 合成器 ----
         comp = CreateD3DCompositor();
@@ -566,6 +586,9 @@ int RunSmoke(const SmokeOptions& opt) {
         if (!pacer.Init(opt.fps)) break;
 
         const i64 totalTicks = (i64)opt.seconds * opt.fps;
+        // 音频线程比正式计时早启动约 100–300ms，速率自检要扣掉这段预采集
+        const u64 audioFramesAtStart = audioFrames.load(std::memory_order_relaxed);
+        const u64 loopStartMs = ::GetTickCount64();
         std::string ptsCsv;
         std::vector<i16> audioBuf(48000 * 2);
 
@@ -803,8 +826,8 @@ int RunSmoke(const SmokeOptions& opt) {
         // 音频速率自检：帧数应与时长基本一致（48 kHz）。
         // 补零凑块、丢帧、重采样错误都会让这个比值明显偏离 1，直接告警。
         {
-            const double secs = opt.fps > 0 ? (double)totalTicks / opt.fps : 0.0;
-            const double af = (double)audioFrames.load();
+            const double secs = (double)(::GetTickCount64() - loopStartMs) / 1000.0;
+            const double af = (double)(audioFrames.load() - audioFramesAtStart);
             if (secs > 1.0 && af > 0) {
                 const double ratio = af / (secs * 48000.0);
                 if (ratio < 0.8 || ratio > 1.25) {
@@ -882,8 +905,12 @@ int RunSmoke(const SmokeOptions& opt) {
     if (camera) {
         camera->Stop();
         if (camera->Abandoned()) {
-            // 采集线程仍在跑：绝不能析构对象，整体泄漏（进程马上退出）
-            SS_LOG_WARN("teardown: 摄像头线程未退出，泄漏该对象以避免崩溃");
+            // 采集线程仍在跑：绝不能析构对象，整体泄漏（进程马上退出）。
+            // 同时清掉错误回调（它捕获了 RunSmoke 的栈引用），并跳过 MFShutdown——
+            // 那个线程可能还在 Media Foundation 里，关掉 MF 会让它踩空。
+            camera->SetErrorSink(ErrorSink{});
+            skipMfShutdown = true;
+            SS_LOG_WARN("teardown: 摄像头线程未退出，泄漏对象并跳过 MFShutdown");
             (void)camera.release();
         }
     }
@@ -895,7 +922,7 @@ int RunSmoke(const SmokeOptions& opt) {
     pcmFile.Close();
     flv.Close();
 
-    ::MFShutdown();
+    if (!skipMfShutdown) ::MFShutdown();
     SS_LOG_INFO("teardown: 5/5 完成");
     SetState(rc == 0 ? RunState::Idle : RunState::Error);
     return rc;

@@ -1,6 +1,6 @@
 ﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="SimpleStreamer" version="0.6.4.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="SimpleStreamer" version="0.6.5.0" processorArchitecture="amd64"/>
   <description>SimpleStreamer - Windows RTMP streaming client</description>
 
   <!-- comctl32 v6：控件按 Win11/10 视觉样式渲染（按钮/下拉框/分组框不再走 v5.82 经典外观）。
