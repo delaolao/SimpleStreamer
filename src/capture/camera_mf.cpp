@@ -342,8 +342,13 @@ private:
             if (FAILED(hr)) {
                 if (m_run.load()) {
                     // 运行中读帧失败属于"设备断开"，不是"打不开摄像头"（E101 会误导）
-                    SS_LOG_WARN("camera: 读取失败 %s", FormatHr(hr).c_str());
-                    lost = true;
+                    // 运行中读帧失败：区分"被占用"与"设备断开"
+                    if ((unsigned)hr == 0xC00D3704u) {   // MF_E_HW_MFT_FAILED_START_STREAMING
+                        if (!m_lost.exchange(true))
+                            Report(ErrCode::E103, L"摄像头被其它程序占用");
+                    } else {
+                        SS_LOG_WARN("camera: 读取失败 %s", FormatHr(hr).c_str());
+                    }
                 }
                 goto read_end;
 
