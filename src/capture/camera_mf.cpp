@@ -100,6 +100,9 @@ public:
         m_lost = false;
         m_run = true;
         m_loopDone = false;
+        m_lastFrameMs = ::GetTickCount64();
+        m_forceLost = false;
+        m_watch = std::thread([this] { Watchdog(); });
         m_thread = std::thread([this] { Loop(); });
         return S_OK;
     }
@@ -207,6 +210,7 @@ public:
         // 先 Flush 打断，再有界等待；等不到就放弃 —— 但放弃之后**绝不能**释放
         // m_reader / 纹理：线程还在用它们，释放就是 0xC000070A 崩溃。
         if (m_reader) m_reader->Flush(kFirstVideo);
+        if (m_watch.joinable()) m_watch.join();
         if (m_thread.joinable()) {
             bool done = false;
             for (int i = 0; i < 30 && !done; ++i) {   // 最多 3 秒
@@ -259,8 +263,34 @@ private:
         if (m_sink) m_sink(code, detail);
     }
 
+    // 看门狗：拔掉 USB 摄像头时 MF 的 ReadSample 会一直阻塞，循环根本没机会发现，
+    // 所以这里 3 秒没出帧就主动 Flush 打断读取，并标记失联交给外层重连。
+    void Watchdog() {
+        while (m_run.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (!m_run.load(std::memory_order_relaxed)) break;
+            const u64 now = ::GetTickCount64();
+            if (now - m_lastFrameMs.load(std::memory_order_relaxed) < 3000) continue;
+            if (!m_lost.exchange(true)) {
+                m_lostSinceMs = now;
+                SS_LOG_WARN("camera: 3 秒没有画面，判定设备失联，中断读取");
+                Report(ErrCode::E104, L"摄像头已断开");
+            } else if (m_lostSinceMs && now - m_lostSinceMs > 60000) {
+                if (!m_giveUp.exchange(true))
+                    SS_LOG_ERROR("camera: 重连 60 秒仍无画面，放弃（请重新开始推流）");
+                continue;
+            }
+            if (m_giveUp.load()) continue;
+            m_forceLost = true;
+            ComPtr<IMFSourceReader> r = m_reader;
+            if (r) r->Flush(kFirstVideo);
+            m_lastFrameMs = now;
+        }
+    }
+
     // 失联后每 2 秒重试一次，最多 60 秒；成功返回 true
     bool TryReopen() {
+        if (m_giveUp.load()) return false;
         const u64 startMs = ::GetTickCount64();
         int attempt = 0;
         while (m_run.load(std::memory_order_relaxed)) {
@@ -273,7 +303,7 @@ private:
             ++attempt;
             bool conv = false;
             if (SUCCEEDED(OpenReader(conv)) && SUCCEEDED(EnsureTextures())) {
-                m_lost = false;
+                // 不清 m_lost：只有真正出帧才算恢复，否则 60 秒计时会被反复重置
                 SS_LOG_INFO("camera: 第 %d 次重连成功，恢复出帧", attempt);
                 return true;
             }
@@ -293,8 +323,13 @@ private:
             DWORD idx = 0, flags = 0;
             LONGLONG ts = 0;
             ComPtr<IMFSample> sample;
-            HRESULT hr = m_reader->ReadSample(kFirstVideo, 0, &idx,
-                                              &flags, &ts, sample.GetAddressOf());
+            HRESULT hr = S_OK;
+            if (m_forceLost.exchange(false)) {   // 看门狗判定失联：跳出读循环去重连
+                lost = true;
+                goto read_end;
+            }
+            hr = m_reader->ReadSample(kFirstVideo, 0, &idx,
+                                          &flags, &ts, sample.GetAddressOf());
             if (FAILED(hr)) {
                 if (m_run.load()) {
                     Report(MapCameraOpenHr(hr), L"读取摄像头帧失败");
@@ -355,6 +390,11 @@ private:
                     m_pending = std::move(f);
                 }
                 m_frames.fetch_add(1, std::memory_order_relaxed);
+                m_lastFrameMs.store(::GetTickCount64(), std::memory_order_relaxed);
+                if (m_lost.exchange(false)) {
+                    m_lostSinceMs = 0;
+                    SS_LOG_INFO("camera: 画面已恢复");
+                }
             }
             buf->Unlock();
         }
@@ -395,6 +435,11 @@ private:
     u32 m_texW = 0, m_texH = 0;
     DXGI_FORMAT m_texFmt = DXGI_FORMAT_UNKNOWN;
     std::atomic<bool> m_lost{false};   // 失联中（画面冻结），供冻结提示用
+    std::atomic<u64> m_lastFrameMs{0};   // 最近一次出帧时刻（看门狗用）
+    std::atomic<bool> m_forceLost{false};   // 看门狗判定失联
+    std::atomic<u64> m_lostSinceMs{0};   // 失联起始时刻（60 秒后放弃）
+    std::atomic<bool> m_giveUp{false};
+    std::thread m_watch;
     ErrorSink m_sink;
 };
 
