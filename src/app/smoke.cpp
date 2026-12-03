@@ -313,24 +313,25 @@ int RunSmoke(const SmokeOptions& opt) {
         if (opt.useCamera) {
             // 创建摄像头采集对象。开播时调用一次；断线重连时再调用 ——
             // 复用同一条已验证的路径，不引入新的采集写法。
+            // 只负责"造一个新的采集对象"，不碰旧的 —— 旧的继续提供冻结画面和失联状态，
+            // 新的建成功才替换，避免拔线期间画面/提示一起消失。
             StartCamera = [&]() -> bool {
-                camera = CreateMfCameraSource();
-                if (!camera) return false;
-                camera->SetErrorSink([&](ErrCode c, const std::wstring& d) {
+                auto nc = CreateMfCameraSource();
+                if (!nc) return false;
+                // 建立期间先挂静默回调：失败时不要弹出"打不开摄像头"，那只在首次开播才该提示
+                nc->SetErrorSink([](ErrCode, const std::wstring&) {});
+                if (FAILED(nc->AttachDevice(dev.Get()))) return false;
+                bool converted = false;
+                if (FAILED(nc->Start(opt.cameraId, converted))) return false;
+                nc->SetErrorSink([&](ErrCode c, const std::wstring& d) {
                     SS_LOG_ERROR("camera error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
                     Degrade(c, d);
                 });
-                if (FAILED(camera->AttachDevice(dev.Get()))) {
-                    SS_LOG_ERROR("smoke: camera AttachDevice 失败");
-                    camera.reset();
-                    return false;
+                if (camera) {
+                    camera->SetErrorSink(ErrorSink{});
+                    camera->Stop();
                 }
-                bool converted = false;
-                if (FAILED(camera->Start(opt.cameraId, converted))) {
-                    SS_LOG_ERROR("smoke: 摄像头启动失败，改为纯桌面");
-                    camera.reset();
-                    return false;
-                }
+                camera = std::move(nc);
                 SS_LOG_INFO("smoke: camera started converted=%d", converted ? 1 : 0);
                 return true;
             };
