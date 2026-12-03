@@ -499,7 +499,7 @@ LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SelectObject(dc, smallF);
             RECT rTip = rc;
             rTip.top = rNum.bottom;
-            DrawTextW(dc, L"输出到这块屏幕", -1, &rTip, DT_CENTER | DT_TOP | DT_SINGLELINE);
+            DrawTextW(dc, L"用这块屏幕直播", -1, &rTip, DT_CENTER | DT_TOP | DT_SINGLELINE);
             SelectObject(dc, old);
             DeleteObject(big);
             DeleteObject(smallF);
