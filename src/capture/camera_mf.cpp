@@ -33,7 +33,7 @@ public:
     const wchar_t* Name() const override { return L"MF 摄像头"; }
     void SetErrorSink(ErrorSink s) override { m_sink = std::move(s); }
     u64 FrameCount() const override { return m_frames.load(std::memory_order_relaxed); }
-    bool Lost() const override { return false; }   // 回退版：暂不做断线检测
+    bool Lost() const override { return m_lost.load(); }
     u64 SkippedFrames() const override { return m_skipped.load(std::memory_order_relaxed); }
 
     HRESULT AttachDevice(ID3D11Device* dev) override {
@@ -325,6 +325,7 @@ private:
                     m_pending = std::move(f);
                 }
                 m_frames.fetch_add(1, std::memory_order_relaxed);
+                m_lost = false;
             }
             buf->Unlock();
         }
@@ -333,6 +334,7 @@ private:
             // 必须释放 SourceReader：摄像头被别的程序独占后读帧会持续失败，
             // 不释放的话本进程会一直占着设备，用户即使关掉占用方也无法恢复
             // （实测 Chrome 关掉后 SimpleStreamer 仍报 "Could not RenderStream"）。
+            m_lost = true;   // 仅标记，供"冻结提示"用；采集结构保持 v0.6.5 原样
             m_run = false;
             m_reader.Reset();
             std::lock_guard<std::mutex> lk(m_mu);
@@ -355,6 +357,7 @@ private:
     std::thread m_thread;
     std::atomic<bool> m_run{false};
     std::atomic<u64> m_frames{0};
+    std::atomic<bool> m_lost{false};
     std::mutex m_mu;
     RawFrame m_pending;
     u32 m_width = 0, m_height = 0, m_stride = 0;
