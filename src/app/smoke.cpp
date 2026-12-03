@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -215,6 +215,16 @@ const wchar_t* RunStateText(RunState s) {
 }
 
 static std::mutex g_gpuLock;
+
+// 测试钩子：SS_SIMULATE_CAM_LOST=1 时强制"摄像头失联"，用于验证冻结提示
+static bool CameraLostForTest(ICameraSource* cam) {
+    static const bool sim = [] {
+        wchar_t b[8]{};
+        return ::GetEnvironmentVariableW(L"SS_SIMULATE_CAM_LOST", b, 8) > 0;
+    }();
+    if (sim) return true;
+    return cam && cam->Lost();
+}
 
 int RunSmoke(const SmokeOptions& opt) {
     RegisterUrlSecrets(opt.rtmpUrl, opt.rtmpKey);   // 先脱敏，再写任何日志
@@ -674,7 +684,8 @@ int RunSmoke(const SmokeOptions& opt) {
                 const i64 t0 = QpcNow100ns();
                 hr = comp->Compose(lastDesktop.tex.Get(),
                                    (opt.pip && haveCamera) ? lastCamera.tex.Get() : nullptr, &nv12,
-                                   (opt.pip && haveCamera) ? lastCamera.fence.get() : nullptr);
+                                   (opt.pip && haveCamera) ? lastCamera.fence.get() : nullptr,
+                                       CameraLostForTest(camera.get()));
                 const i64 t1 = QpcNow100ns();
                 if (SUCCEEDED(hr) && nv12) {
                     if (wantNv12 &&

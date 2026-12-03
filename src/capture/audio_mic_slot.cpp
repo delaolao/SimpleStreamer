@@ -1,4 +1,4 @@
-#include "ss/audio_mic_slot.h"
+﻿#include "ss/audio_mic_slot.h"
 
 #include "ss/log.h"
 
@@ -108,26 +108,31 @@ private:
         if (m_next100 < now - 10000000LL) m_next100 = now;
     }
 
+    // 每 2 秒巡检一次：要开但没开 → 尝试打开；不要开但开着 → 关闭。
+    // 这样设备被拔掉（运行中失效）或首次打开失败后，都会自动重试，
+    // 插回来自动恢复，不需要老师点"停止-开始"。
+    bool HasDevice() {
+        std::lock_guard<std::mutex> lk(m_srcMu);
+        return m_active != nullptr;
+    }
+
     void ControlLoop() {
-        // 注意：m_quit 只在本线程外被 Stop() 置位，OpenDevice 里也会检查它
-        bool applied = false;   // 已应用的目标状态
         for (;;) {
-            bool want = false;
             {
                 std::unique_lock<std::mutex> lk(m_reqMu);
-                m_reqCv.wait(lk, [this] { return m_quit || m_want != m_appliedWant; });
+                m_reqCv.wait_for(lk, std::chrono::milliseconds(2000), [this] {
+                    return m_quit || m_want != m_appliedWant || m_retry.exchange(false);
+                });
                 if (m_quit) break;
-                want = m_want;
-                m_appliedWant = want;
+                m_appliedWant = m_want;
             }
-
-            if (want) {
+            const bool want = m_want;
+            const bool has = HasDevice();
+            if (want && !has) {
                 OpenDevice();
-            } else {
+            } else if (!want && has) {
                 CloseDevice();
             }
-            applied = want;
-            (void)applied;
         }
         CloseDevice();
     }
@@ -148,6 +153,8 @@ private:
                 std::lock_guard<std::mutex> lk(m_srcMu);
                 m_active.reset();   // 设备失效：回到静音，推流不受影响
             }
+            m_retry = true;
+            m_reqCv.notify_all();
             if (m_sink) m_sink(c, d);
         });
         const HRESULT hr = src->Start(m_deviceId);
@@ -199,6 +206,7 @@ private:
     std::shared_ptr<IAudioSource> m_active;   // 音频线程只短暂持锁取一份引用
 
     std::atomic<int> m_state{Off};
+    std::atomic<bool> m_retry{false};   // 运行中设备失效 → 让控制线程立刻重试
     i64 m_next100 = 0;
 };
 

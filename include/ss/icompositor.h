@@ -16,7 +16,8 @@ public:
     // cameraFence 可为空；非空时合成器在用完 camera 纹理后必须 MarkUsed，
     // 采集方据此判断能否安全覆写该纹理。
     virtual HRESULT Compose(ID3D11Texture2D* desktop, ID3D11Texture2D* camera,
-                            ID3D11Texture2D** outNv12, GpuFence* cameraFence = nullptr) = 0;
+                            ID3D11Texture2D** outNv12, GpuFence* cameraFence = nullptr,
+                            bool cameraLost = false) = 0;
 };
 
 std::unique_ptr<IVideoCompositor> CreateD3DCompositor();

@@ -43,6 +43,8 @@ public:
     virtual HRESULT Enumerate(std::vector<CameraInfo>& out) = 0;
     // 请求 1280x720@30 NV12；converted=true 表示使用了原生格式，管线内需转换
     virtual HRESULT Start(const std::wstring& deviceId, bool& converted) = 0;
+    // 摄像头失联中（画面冻结、正在自动重连）
+    virtual bool Lost() const { return false; }
     // true = 停止时线程卡死被放弃，上层必须泄漏本对象（不能析构）
     virtual bool Abandoned() const { return false; }
 };

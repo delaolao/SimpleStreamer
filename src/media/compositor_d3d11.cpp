@@ -103,7 +103,7 @@ public:
     }
 
     HRESULT Compose(ID3D11Texture2D* desktop, ID3D11Texture2D* camera,
-                    ID3D11Texture2D** outNv12, GpuFence* cameraFence) override {
+                    ID3D11Texture2D** outNv12, GpuFence* cameraFence, bool cameraLost) override {
         if (!desktop || !outNv12) return E_INVALIDARG;
         *outNv12 = nullptr;
         GpuGuard gpu;   // 立即上下文跨线程串行化
@@ -141,12 +141,30 @@ public:
             }
         }
 
+        // 摄像头失联：画面是冻结的，必须让老师/学生一眼看出来，否则会误以为"网络卡了"
+        if (cameraLost) {
+            if (SUCCEEDED(EnsureLostTex()) && m_lostTex) {
+                D3D11_TEXTURE2D_DESC td{};
+                m_lostTex->GetDesc(&td);
+                const int tw = (int)(m_outW * 3 / 5);
+                const int th = (int)td.Height * tw / (int)td.Width;
+                RECT dst{(LONG)(((int)m_outW - tw) / 2),
+                         (LONG)(((int)m_outH - th) / 2),
+                         (LONG)(((int)m_outW + tw) / 2),
+                         (LONG)(((int)m_outH + th) / 2)};
+                const HRESULT bhr = Blit(target, m_lostTex.Get(), td.Width, td.Height, m_slotLost, dst);
+                { static bool once = false; if (!once) { once = true;
+                  SS_LOG_INFO("compositor: 失联提示 blit hr=%s dst=(%ld,%ld,%ld,%ld)",
+                              FormatHr(bhr).c_str(), dst.left, dst.top, dst.right, dst.bottom); } }
+            }
+        }
+
         *outNv12 = target;
         return S_OK;
     }
 
 private:
-    static constexpr int kSlots = 2;
+    static constexpr int kSlots = 3;
 
     // 引用计数为 1 表示只有池自己持有 → 没有下游在用，可以重画。
     // 编码器零拷贝时会持有纹理，此时必须另分配一张，否则会撕裂画面。
@@ -218,8 +236,9 @@ private:
 
     HRESULT MakeInputView(ID3D11Texture2D* src, u32 w, u32 h, int slot,
                           ID3D11VideoProcessorInputView** view, Processor*& proc) {
-        const bool firstSlot = (slot == m_slotDesktop);
-        Processor& p = firstSlot ? m_procDesktop : m_procCamera;
+        Processor& p = (slot == m_slotDesktop) ? m_procDesktop
+                      : (slot == m_slotLost)  ? m_procLost
+                                              : m_procCamera;
         if (!p.Matches(w, h)) {
             HRESULT hr = CreateProcessor(m_vdev.Get(), w, h, m_outW, m_outH, p);
             if (FAILED(hr)) {
@@ -309,6 +328,94 @@ private:
         return m_vctx->VideoProcessorBlt(p->vp.Get(), outView.Get(), 0, 1, &s);
     }
 
+    // 生成"摄像头已断开"提示图（GDI 画字 → 转 NV12 → 纹理），只做一次
+    HRESULT EnsureLostTex() {
+        if (m_lostTex) return S_OK;
+        const int W = 720, H = 112;
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = W;
+        bi.bmiHeader.biHeight = -H;   // 自上而下
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC dc = CreateCompatibleDC(nullptr);
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp || !bits) {
+            if (bmp) DeleteObject(bmp);
+            DeleteDC(dc);
+            return E_FAIL;
+        }
+        HGDIOBJ old = SelectObject(dc, bmp);
+        RECT rc{0, 0, W, H};
+        HBRUSH bg = CreateSolidBrush(RGB(150, 24, 24));
+        FillRect(dc, &rc, bg);
+        DeleteObject(bg);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        HFONT f = CreateFontW(-44, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                              OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH, L"Microsoft YaHei UI");
+        HGDIOBJ oldF = SelectObject(dc, f);
+        DrawTextW(dc, L"摄像头已断开，正在尝试重连…", -1, &rc,
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, oldF);
+        DeleteObject(f);
+        GdiFlush();
+
+        // RGB → NV12（BT.709 limited）
+        const u32 ySize = (u32)W * H;
+        std::vector<u8> nv12(ySize + ySize / 2, 0);
+        const u8* px = (const u8*)bits;
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const u8* p3 = px + ((size_t)y * W + x) * 4;
+                const double R = p3[2], G = p3[1], B = p3[0];
+                const double Y = 16 + 0.183 * R + 0.614 * G + 0.062 * B;
+                nv12[(size_t)y * W + x] = (u8)(Y < 16 ? 16 : (Y > 235 ? 235 : Y));
+            }
+        }
+        u8* uv = nv12.data() + ySize;
+        for (int y = 0; y < H / 2; ++y) {
+            for (int x = 0; x < W / 2; ++x) {
+                double r = 0, g = 0, b = 0;
+                for (int dy = 0; dy < 2; ++dy) {
+                    for (int dx = 0; dx < 2; ++dx) {
+                        const u8* p3 = px + ((size_t)(y * 2 + dy) * W + (x * 2 + dx)) * 4;
+                        r += p3[2]; g += p3[1]; b += p3[0];
+                    }
+                }
+                r /= 4; g /= 4; b /= 4;
+                const double U = 128 - 0.101 * r - 0.339 * g + 0.439 * b;
+                const double V = 128 + 0.439 * r - 0.399 * g - 0.040 * b;
+                uv[(size_t)y * W + x * 2] = (u8)(U < 16 ? 16 : (U > 240 ? 240 : U));
+                uv[(size_t)y * W + x * 2 + 1] = (u8)(V < 16 ? 16 : (V > 240 ? 240 : V));
+            }
+        }
+
+        SelectObject(dc, old);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = W;
+        d.Height = H;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_NV12;
+        d.SampleDesc = {1, 0};
+        d.Usage = D3D11_USAGE_DEFAULT;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA sd{};
+        sd.pSysMem = nv12.data();
+        sd.SysMemPitch = (UINT)W;
+        sd.SysMemSlicePitch = 0;
+        HRESULT hr = m_dev->CreateTexture2D(&d, &sd, m_lostTex.GetAddressOf());
+        if (FAILED(hr)) SS_LOG_WARN("compositor: 失联提示纹理创建失败 %s", FormatHr(hr).c_str());
+        return hr;
+    }
+
     ComPtr<ID3D11Device> m_dev;
     ComPtr<ID3D11DeviceContext> m_ctx;
     ComPtr<ID3D11VideoDevice> m_vdev;
@@ -323,6 +430,9 @@ private:
 
     Processor m_procDesktop;
     Processor m_procCamera;
+    Processor m_procLost;   // 摄像头失联提示用
+    ComPtr<ID3D11Texture2D> m_lostTex;
+    static constexpr int m_slotLost = 2;
 
     ComPtr<ID3D11Texture2D> m_copy[kSlots];
     u32 m_copyW = 0, m_copyH = 0;
