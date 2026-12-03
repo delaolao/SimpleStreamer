@@ -266,7 +266,9 @@ private:
                                               &flags, &ts, sample.GetAddressOf());
             if (FAILED(hr)) {
                 if (m_run.load()) {
-                    Report(MapCameraOpenHr(hr), L"读取摄像头帧失败");
+                    // 运行中读帧失败是"设备断开"，不是"打不开摄像头"（E101 会误导）
+                    SS_LOG_WARN("camera: 读取失败 %s", FormatHr(hr).c_str());
+                    Report(ErrCode::E104, L"摄像头已断开");
                     lost = true;
                 }
                 break;
