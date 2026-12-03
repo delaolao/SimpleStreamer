@@ -304,9 +304,18 @@ int RunSmoke(const SmokeOptions& opt) {
         if (FAILED(desktop->Start(opt.monitorIndex, opt.fps))) break;
 
         // ---- 摄像头（可选）----
+        bool camRetrying = false;
+        bool camGiveUp = false;
+        u64 camLostSinceMs = 0;
+        u64 camLastTryMs = 0;
+        int camAttempts = 0;
+        std::function<bool()> StartCamera;   // 断线重连时复用同一条创建路径
         if (opt.useCamera) {
-            camera = CreateMfCameraSource();
-            if (camera) {
+            // 创建摄像头采集对象。开播时调用一次；断线重连时再调用 ——
+            // 复用同一条已验证的路径，不引入新的采集写法。
+            StartCamera = [&]() -> bool {
+                camera = CreateMfCameraSource();
+                if (!camera) return false;
                 camera->SetErrorSink([&](ErrCode c, const std::wstring& d) {
                     SS_LOG_ERROR("camera error %s: %s", W2U(ErrName(c)).c_str(), W2U(d).c_str());
                     Degrade(c, d);
@@ -314,16 +323,18 @@ int RunSmoke(const SmokeOptions& opt) {
                 if (FAILED(camera->AttachDevice(dev.Get()))) {
                     SS_LOG_ERROR("smoke: camera AttachDevice 失败");
                     camera.reset();
-                } else {
-                    bool converted = false;
-                    if (FAILED(camera->Start(opt.cameraId, converted))) {
-                        SS_LOG_ERROR("smoke: 摄像头启动失败，改为纯桌面");
-                        camera.reset();
-                    } else {
-                        SS_LOG_INFO("smoke: camera started converted=%d", converted ? 1 : 0);
-                    }
+                    return false;
                 }
-            }
+                bool converted = false;
+                if (FAILED(camera->Start(opt.cameraId, converted))) {
+                    SS_LOG_ERROR("smoke: 摄像头启动失败，改为纯桌面");
+                    camera.reset();
+                    return false;
+                }
+                SS_LOG_INFO("smoke: camera started converted=%d", converted ? 1 : 0);
+                return true;
+            };
+            StartCamera();
         }
 
         // ---- 麦克风（可选）----
@@ -665,6 +676,31 @@ int RunSmoke(const SmokeOptions& opt) {
 
             const i64 tG0 = QpcNow100ns();
             RawFrame df;
+            // ---- 摄像头断线自动重连 ----
+            // 采集对象自己不做重启（那样改会坏掉读帧），改为整对象重建：
+            // 走的就是开播时那条已验证的路径。
+            if (StartCamera) {
+                if (camera && camera->Lost()) camRetrying = true;
+                if (camRetrying && !camGiveUp) {
+                    const u64 nowMs = ::GetTickCount64();
+                    if (!camLostSinceMs) camLostSinceMs = nowMs;
+                    if (nowMs - camLastTryMs >= 2000) {
+                        camLastTryMs = nowMs;
+                        ++camAttempts;
+                        SS_LOG_WARN("camera: 尝试重建采集（第 %d 次）", camAttempts);
+                        if (StartCamera()) {
+                            camRetrying = false;
+                            camLostSinceMs = 0;
+                            camAttempts = 0;
+                            SS_LOG_INFO("camera: 重建成功，恢复出帧");
+                        } else if (nowMs - camLostSinceMs > 60000) {
+                            camGiveUp = true;
+                            SS_LOG_ERROR("camera: 60 秒未能恢复，放弃（请重新开始推流）");
+                        }
+                    }
+                }
+            }
+
             if (desktop->TryGetLatest(df)) {
                 lastDesktop = std::move(df);
                 haveDesktop = true;
