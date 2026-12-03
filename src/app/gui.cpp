@@ -1,4 +1,4 @@
-﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/gui.h"
 
 #include "ss/config.h"
@@ -824,6 +824,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_ERROR: {
             auto* tech = (std::wstring*)lp;
             const ErrCode code = (ErrCode)wp;
+            if ((int)code == -1) {   // 约定：可选源已恢复，清掉降级提示
+                g_degradedNote.clear();
+                SS_LOG_INFO("gui: 可选源已恢复，清除降级提示");
+                RefreshStatus();
+                delete tech;
+                return 0;
+            }
             const ErrMessage m = ErrMessageOf(code);
             g_state = RunState::Error;
             g_errorStatus = std::wstring(m.title) + L"（" + ErrName(code) + L"）";

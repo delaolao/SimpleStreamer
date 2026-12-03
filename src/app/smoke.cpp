@@ -1,4 +1,4 @@
-#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
+﻿#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS 1
 #include "ss/smoke.h"
 
 #include "ss/cfr.h"
@@ -694,6 +694,7 @@ int RunSmoke(const SmokeOptions& opt) {
                             camLostSinceMs = 0;
                             camAttempts = 0;
                             SS_LOG_INFO("camera: 重建成功，恢复出帧");
+                            if (opt.onDegraded) opt.onDegraded((ErrCode)-1, L"");
                         } else if (nowMs - camLostSinceMs > 60000) {
                             camGiveUp = true;
                             SS_LOG_ERROR("camera: 60 秒未能恢复，放弃（请重新开始推流）");
