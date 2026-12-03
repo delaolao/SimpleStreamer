@@ -674,6 +674,14 @@ void StartStream(HWND hwnd) {
         ::PostMessageW(hwnd, WM_APP_ERROR, (WPARAM)c, (LPARAM)msg);
     };
     opt.onDegraded = [hwnd](ErrCode c, const std::wstring& d) {
+        // 可选源已恢复：直接清提示，不走错误码查表（-1 是约定值，查表会落到 E500）
+        if ((int)c == -1) {
+            g_degradedNote.clear();
+            SS_LOG_INFO("gui: 可选源已恢复，清除降级提示");
+            RefreshStatus();
+            return;
+        }
+        SS_LOG_WARN("gui: 可选源降级 code=%d", (int)c);
         auto* msg = new std::wstring(d);
         ::PostMessageW(hwnd, WM_APP_DEGRADED, (WPARAM)c, (LPARAM)msg);
     };
