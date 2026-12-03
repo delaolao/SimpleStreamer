@@ -33,7 +33,7 @@ public:
     const wchar_t* Name() const override { return L"MF 摄像头"; }
     void SetErrorSink(ErrorSink s) override { m_sink = std::move(s); }
     u64 FrameCount() const override { return m_frames.load(std::memory_order_relaxed); }
-    bool Lost() const override { return m_lost.load(); }
+    bool Lost() const override { return false; }   // 回退版：暂不做断线检测
     u64 SkippedFrames() const override { return m_skipped.load(std::memory_order_relaxed); }
 
     HRESULT AttachDevice(ID3D11Device* dev) override {
@@ -84,53 +84,33 @@ public:
             Report(ErrCode::E101, L"未初始化 D3D11 设备");
             return E_FAIL;
         }
-        m_deviceId = deviceId;   // 记住，重连时用
-        bool usesNative = false;
-        HRESULT hr = OpenReader(usesNative);
-        if (FAILED(hr)) {
-            Report(MapCameraOpenHr(hr), L"打开摄像头失败");
-            return hr;
-        }
-        hr = EnsureTextures();
-        if (FAILED(hr)) {
-            Report(ErrCode::E101, L"创建摄像头纹理失败");
-            return hr;
-        }
-        converted = usesNative;
-        m_lost = false;
-        m_run = true;
-        m_loopDone = false;
-        m_lastFrameMs = ::GetTickCount64();
-        m_forceLost = false;
-        m_watch = std::thread([this] { Watchdog(); });
-        m_thread = std::thread([this] { Loop(); });
-        return S_OK;
-    }
 
-    // 打开（或重新打开）设备并配置格式。重连时复用同一份逻辑。
-    HRESULT OpenReader(bool& usesNative) {
-        usesNative = false;
         ComPtr<IMFAttributes> attrs;
         HRESULT hr = MFCreateAttributes(attrs.GetAddressOf(), 2);
         if (FAILED(hr)) return hr;
         attrs->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID);
-        if (!m_deviceId.empty())
+        if (!deviceId.empty())
             attrs->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                             m_deviceId.c_str());
+                             deviceId.c_str());
 
         IMFActivate** devs = nullptr;
         UINT32 count = 0;
         hr = MFEnumDeviceSources(attrs.Get(), &devs, &count);
         if (FAILED(hr) || count == 0) {
             if (devs) CoTaskMemFree(devs);
+            Report(ErrCode::E101, L"未找到摄像头");
             return E_FAIL;
         }
+
         ComPtr<IMFMediaSource> src;
         hr = devs[0]->ActivateObject(IID_PPV_ARGS(src.GetAddressOf()));
         for (UINT32 i = 0; i < count; ++i) devs[i]->Release();
         CoTaskMemFree(devs);
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) {
+            Report(MapCameraOpenHr(hr), L"打开摄像头失败 " + U2W(FormatHr(hr)));
+            return hr;
+        }
 
         ComPtr<IMFAttributes> rattr;
         MFCreateAttributes(rattr.GetAddressOf(), 3);
@@ -140,69 +120,82 @@ public:
 
         hr = MFCreateSourceReaderFromMediaSource(src.Get(), rattr.Get(),
                                                 m_reader.ReleaseAndGetAddressOf());
-        if (FAILED(hr)) return hr;
+        if (FAILED(hr)) {
+            Report(MapCameraOpenHr(hr), L"创建 SourceReader 失败");
+            return hr;
+        }
 
+        // 首选 NV12 1280x720@30
+        bool usesNative = false;
         hr = SetType(MFVideoFormat_NV12, 1280, 720, 30);
         if (FAILED(hr)) {
+            SS_LOG_WARN("camera: NV12 1280x720@30 不接受（%s），尝试 YUY2",
+                        FormatHr(hr).c_str());
             hr = SetType(MFVideoFormat_YUY2, 1280, 720, 30);
             usesNative = true;
         }
-        if (FAILED(hr)) usesNative = true;
+        if (FAILED(hr)) {
+            SS_LOG_WARN("camera: YUY2 也不接受，改用设备当前格式");
+            usesNative = true;
+        }
 
         ComPtr<IMFMediaType> actual;
-        hr = m_reader->GetCurrentMediaType(kFirstVideo, actual.GetAddressOf());
-        if (FAILED(hr)) return hr;
+        hr = m_reader->GetCurrentMediaType(kFirstVideo,
+                                           actual.GetAddressOf());
+        if (FAILED(hr)) {
+            Report(ErrCode::E101, L"读取摄像头格式失败");
+            return hr;
+        }
         UINT32 w = 0, h = 0, num = 0, den = 1;
         MFGetAttributeSize(actual.Get(), MF_MT_FRAME_SIZE, &w, &h);
         MFGetAttributeRatio(actual.Get(), MF_MT_FRAME_RATE, &num, &den);
         GUID sub{};
         actual->GetGUID(MF_MT_SUBTYPE, &sub);
+
         bool okFmt = false;
         const DXGI_FORMAT dxgi = DxgiOf(sub, okFmt);
-        if (!okFmt) { m_reader.Reset(); return E_FAIL; }
+        if (!okFmt) {
+            Report(ErrCode::E101, L"摄像头格式不受支持（仅 NV12 / YUY2）");
+            return E_FAIL;
+        }
         m_width = w;
         m_height = h;
         m_format = dxgi;
         LONG stride = MFGetAttributeUINT32(actual.Get(), MF_MT_DEFAULT_STRIDE, w);
         if (stride < 0) stride = -stride;
         m_stride = (u32)stride;
+        converted = usesNative;
         SS_LOG_INFO("camera: %ux%u @%u/%u dxgi=%u stride=%u native=%d", w, h, num, den,
                     (unsigned)dxgi, m_stride, usesNative ? 1 : 0);
-        return S_OK;
-    }
 
-    // 按当前格式准备纹理环（尺寸变化时重建）
-    HRESULT EnsureTextures() {
-        if (m_tex[0] && m_texW == m_width && m_texH == m_height && m_texFmt == m_format)
-            return S_OK;
-        for (auto& t : m_tex) t.Reset();
-        for (auto& f : m_fence) f.reset();
-        for (int i = 0; i < kTexCount; ++i) {
+        // 上传纹理环（3 张，避免管线读到正在写的纹理）
+        for (int i = 0; i < 3; ++i) {
             D3D11_TEXTURE2D_DESC d{};
-            d.Width = m_width;
-            d.Height = m_height;
+            d.Width = w;
+            d.Height = h;
             d.MipLevels = 1;
             d.ArraySize = 1;
-            d.Format = m_format;
+            d.Format = dxgi;
             d.SampleDesc = {1, 0};
             d.Usage = D3D11_USAGE_DEFAULT;
             d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            HRESULT hr = m_device->CreateTexture2D(&d, nullptr, m_tex[i].ReleaseAndGetAddressOf());
+            hr = m_device->CreateTexture2D(&d, nullptr, m_tex[i].ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr)) m_fence[i] = CreateGpuFence(m_device.Get());
             if (FAILED(hr)) {
                 d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 hr = m_device->CreateTexture2D(&d, nullptr, m_tex[i].ReleaseAndGetAddressOf());
+            if (SUCCEEDED(hr)) m_fence[i] = CreateGpuFence(m_device.Get());
             }
-            if (FAILED(hr)) return hr;
-            m_fence[i] = CreateGpuFence(m_device.Get());
+            if (FAILED(hr)) {
+                Report(ErrCode::E101, L"创建摄像头纹理失败");
+                return hr;
+            }
         }
-        m_texW = m_width;
-        m_texH = m_height;
-        m_texFmt = m_format;
-        for (int i = 0; i < kTexCount; ++i) m_texUsed[i] = false;
-        m_lastSlot = -1;
+
+        m_run = true;
+        m_thread = std::thread([this] { Loop(); });
         return S_OK;
     }
-
 
     void Stop() override {
         m_run = false;
@@ -210,7 +203,6 @@ public:
         // 先 Flush 打断，再有界等待；等不到就放弃 —— 但放弃之后**绝不能**释放
         // m_reader / 纹理：线程还在用它们，释放就是 0xC000070A 崩溃。
         if (m_reader) m_reader->Flush(kFirstVideo);
-        if (m_watch.joinable()) m_watch.join();
         if (m_thread.joinable()) {
             bool done = false;
             for (int i = 0; i < 30 && !done; ++i) {   // 最多 3 秒
@@ -263,102 +255,30 @@ private:
         if (m_sink) m_sink(code, detail);
     }
 
-    // 看门狗：拔掉 USB 摄像头时 MF 的 ReadSample 会一直阻塞，循环根本没机会发现，
-    // 所以这里 3 秒没出帧就主动 Flush 打断读取，并标记失联交给外层重连。
-    void Watchdog() {
-        while (m_run.load(std::memory_order_relaxed)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            if (!m_run.load(std::memory_order_relaxed)) break;
-            const u64 now = ::GetTickCount64();
-            // 从没出过帧（启动 / 重连后一直没画面）：给 5 秒宽限，且按"没有画面"提示，
-            // 不能说成"中途断开"——那是误导，老师会以为刚才还好好的。
-            const bool everHadFrame = m_gotAnyFrame.load(std::memory_order_relaxed);
-            const u64 grace = everHadFrame ? 3000 : 5000;
-            if (now - m_lastFrameMs.load(std::memory_order_relaxed) < grace) continue;
-            if (!m_lost.exchange(true)) {
-                m_lostSinceMs = now;
-                if (everHadFrame) {
-                    SS_LOG_WARN("camera: 3 秒没有画面，判定设备失联，中断读取");
-                    Report(ErrCode::E104, L"摄像头已断开");
-                } else {
-                    SS_LOG_WARN("camera: 5 秒内没有收到任何画面，尝试重新打开");
-                    Report(ErrCode::E101, L"摄像头没有画面");
-                }
-            } else if (m_lostSinceMs && now - m_lostSinceMs > 60000) {
-                if (!m_giveUp.exchange(true))
-                    SS_LOG_ERROR("camera: 重连 60 秒仍无画面，放弃（请重新开始推流）");
-                continue;
-            }
-            if (m_giveUp.load()) continue;
-            m_forceLost = true;
-            ComPtr<IMFSourceReader> r = m_reader;
-            if (r) r->Flush(kFirstVideo);
-            m_lastFrameMs = now;
-        }
-    }
-
-    // 失联后每 2 秒重试一次，最多 60 秒；成功返回 true
-    bool TryReopen() {
-        if (m_giveUp.load()) return false;
-        const u64 startMs = ::GetTickCount64();
-        int attempt = 0;
-        while (m_run.load(std::memory_order_relaxed)) {
-            if (::GetTickCount64() - startMs > 60000) {
-                SS_LOG_ERROR("camera: 重连超时（60 秒），放弃");
-                return false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-            if (!m_run.load(std::memory_order_relaxed)) return false;
-            ++attempt;
-            bool conv = false;
-            if (SUCCEEDED(OpenReader(conv)) && SUCCEEDED(EnsureTextures())) {
-                // 不清 m_lost：只有真正出帧才算恢复，否则 60 秒计时会被反复重置
-                SS_LOG_INFO("camera: 第 %d 次重连成功，恢复出帧", attempt);
-                return true;
-            }
-            SS_LOG_WARN("camera: 第 %d 次重连失败，2 秒后再试", attempt);
-        }
-        return false;
-    }
-
     void Loop() {
         int ring = 0;
         bool lost = false;
         while (m_run.load(std::memory_order_relaxed)) {
-            if (!m_reader) {          // 失联后重新打开设备
-                if (!TryReopen()) break;
-                lost = false;
-            }
             DWORD idx = 0, flags = 0;
             LONGLONG ts = 0;
             ComPtr<IMFSample> sample;
-            HRESULT hr = S_OK;
-            if (m_forceLost.exchange(false)) {   // 看门狗判定失联：跳出读循环去重连
-                lost = true;
-                goto read_end;
-            }
-            hr = m_reader->ReadSample(kFirstVideo, 0, &idx,
-                                          &flags, &ts, sample.GetAddressOf());
+            HRESULT hr = m_reader->ReadSample(kFirstVideo, 0, &idx,
+                                              &flags, &ts, sample.GetAddressOf());
             if (FAILED(hr)) {
                 if (m_run.load()) {
-                    // 运行中读帧失败属于"设备断开"，不是"打不开摄像头"（E101 会误导）
-                    // 运行中读帧失败：区分"被占用"与"设备断开"
-                    if ((unsigned)hr == 0xC00D3704u) {   // MF_E_HW_MFT_FAILED_START_STREAMING
-                        if (!m_lost.exchange(true))
-                            Report(ErrCode::E103, L"摄像头被其它程序占用");
-                    } else {
-                        SS_LOG_WARN("camera: 读取失败 %s", FormatHr(hr).c_str());
-                    }
+                    Report(MapCameraOpenHr(hr), L"读取摄像头帧失败");
+                    lost = true;
                 }
-                goto read_end;
-
+                break;
+            }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
                 if (m_run.load()) {
                     Report(ErrCode::E104, L"摄像头已断开");
                     lost = true;
                 }
-                goto read_end;
+                break;
             }
+            if (flags & MF_SOURCE_READERF_STREAMTICK) continue;
             if (!sample) continue;
 
             ComPtr<IMFMediaBuffer> buf;
@@ -405,27 +325,19 @@ private:
                     m_pending = std::move(f);
                 }
                 m_frames.fetch_add(1, std::memory_order_relaxed);
-                m_lastFrameMs.store(::GetTickCount64(), std::memory_order_relaxed);
-                m_gotAnyFrame = true;
-                if (m_lost.exchange(false)) {
-                    m_lostSinceMs = 0;
-                    SS_LOG_INFO("camera: 画面已恢复");
-                }
             }
             buf->Unlock();
         }
 
-    read_end:
-        if (lost && m_run.load(std::memory_order_relaxed)) {
-            // 设备失联：释放 SourceReader（否则一直占着设备），
-            // 但**不退出线程** —— 外层会每 2 秒重试重连。
+        if (lost) {
+            // 必须释放 SourceReader：摄像头被别的程序独占后读帧会持续失败，
+            // 不释放的话本进程会一直占着设备，用户即使关掉占用方也无法恢复
+            // （实测 Chrome 关掉后 SimpleStreamer 仍报 "Could not RenderStream"）。
+            m_run = false;
             m_reader.Reset();
-            if (!m_lost.exchange(true)) {
-                SS_LOG_WARN("camera: 设备失联，画面冻结，开始自动重连");
-                Report(ErrCode::E104, L"摄像头已断开");
-            }
+            std::lock_guard<std::mutex> lk(m_mu);
+            m_pending = RawFrame();   // 由上层按 E104「画面已冻结」降级
         }
-        }   // while (m_run)
         m_loopDone.store(true, std::memory_order_release);   // 通知 Stop() 可以安全 join
     }
 
@@ -447,16 +359,6 @@ private:
     RawFrame m_pending;
     u32 m_width = 0, m_height = 0, m_stride = 0;
     DXGI_FORMAT m_format = DXGI_FORMAT_UNKNOWN;
-    std::wstring m_deviceId;   // 重连时用
-    u32 m_texW = 0, m_texH = 0;
-    DXGI_FORMAT m_texFmt = DXGI_FORMAT_UNKNOWN;
-    std::atomic<bool> m_lost{false};   // 失联中（画面冻结），供冻结提示用
-    std::atomic<u64> m_lastFrameMs{0};   // 最近一次出帧时刻（看门狗用）
-    std::atomic<bool> m_forceLost{false};   // 看门狗判定失联
-    std::atomic<bool> m_gotAnyFrame{false};   // 是否出过帧（区分"启动无画面"与"中途断开"）
-    std::atomic<u64> m_lostSinceMs{0};   // 失联起始时刻（60 秒后放弃）
-    std::atomic<bool> m_giveUp{false};
-    std::thread m_watch;
     ErrorSink m_sink;
 };
 
