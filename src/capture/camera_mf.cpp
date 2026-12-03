@@ -270,11 +270,20 @@ private:
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             if (!m_run.load(std::memory_order_relaxed)) break;
             const u64 now = ::GetTickCount64();
-            if (now - m_lastFrameMs.load(std::memory_order_relaxed) < 3000) continue;
+            // 从没出过帧（启动 / 重连后一直没画面）：给 5 秒宽限，且按"没有画面"提示，
+            // 不能说成"中途断开"——那是误导，老师会以为刚才还好好的。
+            const bool everHadFrame = m_gotAnyFrame.load(std::memory_order_relaxed);
+            const u64 grace = everHadFrame ? 3000 : 5000;
+            if (now - m_lastFrameMs.load(std::memory_order_relaxed) < grace) continue;
             if (!m_lost.exchange(true)) {
                 m_lostSinceMs = now;
-                SS_LOG_WARN("camera: 3 秒没有画面，判定设备失联，中断读取");
-                Report(ErrCode::E104, L"摄像头已断开");
+                if (everHadFrame) {
+                    SS_LOG_WARN("camera: 3 秒没有画面，判定设备失联，中断读取");
+                    Report(ErrCode::E104, L"摄像头已断开");
+                } else {
+                    SS_LOG_WARN("camera: 5 秒内没有收到任何画面，尝试重新打开");
+                    Report(ErrCode::E101, L"摄像头没有画面");
+                }
             } else if (m_lostSinceMs && now - m_lostSinceMs > 60000) {
                 if (!m_giveUp.exchange(true))
                     SS_LOG_ERROR("camera: 重连 60 秒仍无画面，放弃（请重新开始推流）");
@@ -392,6 +401,7 @@ private:
                 }
                 m_frames.fetch_add(1, std::memory_order_relaxed);
                 m_lastFrameMs.store(::GetTickCount64(), std::memory_order_relaxed);
+                m_gotAnyFrame = true;
                 if (m_lost.exchange(false)) {
                     m_lostSinceMs = 0;
                     SS_LOG_INFO("camera: 画面已恢复");
@@ -438,6 +448,7 @@ private:
     std::atomic<bool> m_lost{false};   // 失联中（画面冻结），供冻结提示用
     std::atomic<u64> m_lastFrameMs{0};   // 最近一次出帧时刻（看门狗用）
     std::atomic<bool> m_forceLost{false};   // 看门狗判定失联
+    std::atomic<bool> m_gotAnyFrame{false};   // 是否出过帧（区分"启动无画面"与"中途断开"）
     std::atomic<u64> m_lostSinceMs{0};   // 失联起始时刻（60 秒后放弃）
     std::atomic<bool> m_giveUp{false};
     std::thread m_watch;
