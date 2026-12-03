@@ -355,19 +355,75 @@ int SelectedKbps() {
     return tbl[idx].kbps;
 }
 
+// 记住下拉里"数据下标"的方式，重新枚举后还能选回原来的设备
+int ComboDataSel(int id) {
+    HWND h = GetDlgItem(g_hwnd, id);
+    if (!h) return -1;
+    const int sel = (int)SendMessageW(h, CB_GETCURSEL, 0, 0);
+    if (sel < 0) return -1;
+    return (int)SendMessageW(h, CB_GETITEMDATA, sel, 0);
+}
+
+void ComboSelectData(int id, int data) {
+    HWND h = GetDlgItem(g_hwnd, id);
+    if (!h || data < 0) return;
+    const int n = (int)SendMessageW(h, CB_GETCOUNT, 0, 0);
+    for (int i = 0; i < n; ++i) {
+        if ((int)SendMessageW(h, CB_GETITEMDATA, i, 0) == data) {
+            SendMessageW(h, CB_SETCURSEL, i, 0);
+            return;
+        }
+    }
+}
+
+// 显示编号：优先用 Windows 自己的编号（\\.\DISPLAYn），实在解析不出来才用枚举序号
+int MonitorNumber(size_t i) {
+    if (i >= g_devices.monitors.size()) return (int)i + 1;
+    const std::wstring& n = g_devices.monitors[i].deviceName;
+    size_t k = n.size();
+    while (k > 0 && n[k - 1] >= L'0' && n[k - 1] <= L'9') --k;
+    if (k < n.size() && k > 0) {
+        const int v = _wtoi(n.c_str() + k);
+        if (v > 0 && v < 100) return v;
+    }
+    return (int)i + 1;
+}
+
+// 相对主屏的位置，帮助老师区分"是哪一块"
+const wchar_t* RelativePos(const MonitorInfo& m, const MonitorInfo* primary) {
+    if (!primary || m.isPrimary) return L"";
+    const LONG mx = (m.boundsPx.left + m.boundsPx.right) / 2;
+    const LONG px = (primary->boundsPx.left + primary->boundsPx.right) / 2;
+    const LONG my = (m.boundsPx.top + m.boundsPx.bottom) / 2;
+    const LONG py = (primary->boundsPx.top + primary->boundsPx.bottom) / 2;
+    if (mx < px) return L" · 主屏左侧";
+    if (mx > px) return L" · 主屏右侧";
+    if (my < py) return L" · 主屏上方";
+    if (my > py) return L" · 主屏下方";
+    return L"";
+}
+
 void FillCombos() {
+    // 重新枚举会重建列表，先把当前选择记下来（热插拔后不能把用户的选择弄丢）
+    const int keepMon = ComboDataSel(IDC_MONITOR);
+    const int keepCam = ComboDataSel(IDC_CAMERA);
+    const int keepMic = ComboDataSel(IDC_MIC);
+
     HWND mon = GetDlgItem(g_hwnd, IDC_MONITOR);
     SendMessageW(mon, CB_RESETCONTENT, 0, 0);
+    const MonitorInfo* primary = nullptr;
+    for (const auto& m : g_devices.monitors) if (m.isPrimary) primary = &m;
     for (size_t i = 0; i < g_devices.monitors.size(); ++i) {
         const auto& m = g_devices.monitors[i];
-        wchar_t buf[160];
-        std::swprintf(buf, 160, L"显示器 %d（%d×%d）%s", (int)i + 1, m.Width(), m.Height(),
-                      m.isPrimary ? L" 主屏" : L"");
+        wchar_t buf[192];
+        std::swprintf(buf, 192, L"屏幕 %d · %d×%d%s", MonitorNumber(i), m.Width(), m.Height(),
+                      m.isPrimary ? L" · 主屏" : RelativePos(m, primary));
         int idx = (int)SendMessageW(mon, CB_ADDSTRING, 0, (LPARAM)buf);
         SendMessageW(mon, CB_SETITEMDATA, idx, (LPARAM)i);
     }
     if (g_devices.monitors.empty()) SendMessageW(mon, CB_ADDSTRING, 0, (LPARAM)L"（未找到显示器）");
-    SendMessageW(mon, CB_SETCURSEL, 0, 0);
+    if (keepMon >= 0 && keepMon < (int)g_devices.monitors.size()) ComboSelectData(IDC_MONITOR, keepMon);
+    else SendMessageW(mon, CB_SETCURSEL, 0, 0);
 
     HWND cam = GetDlgItem(g_hwnd, IDC_CAMERA);
     SendMessageW(cam, CB_RESETCONTENT, 0, 0);
@@ -377,7 +433,15 @@ void FillCombos() {
         int idx = (int)SendMessageW(cam, CB_ADDSTRING, 0, (LPARAM)g_devices.cameras[i].name.c_str());
         SendMessageW(cam, CB_SETITEMDATA, idx, (LPARAM)i);
     }
-    SendMessageW(cam, CB_SETCURSEL, g_devices.cameras.empty() ? 0 : 1, 0);
+    if (g_devices.cameras.empty()) {
+        int e = (int)SendMessageW(cam, CB_ADDSTRING, 0, (LPARAM)L"（未检测到摄像头，插上后会自动刷新）");
+        SendMessageW(cam, CB_SETITEMDATA, e, (LPARAM)-1);
+        SendMessageW(cam, CB_SETCURSEL, e, 0);
+    } else if (keepCam > 0 && keepCam < (int)g_devices.cameras.size()) {
+        ComboSelectData(IDC_CAMERA, keepCam);
+    } else {
+        SendMessageW(cam, CB_SETCURSEL, 1, 0);
+    }
 
     HWND mic = GetDlgItem(g_hwnd, IDC_MIC);
     SendMessageW(mic, CB_RESETCONTENT, 0, 0);
@@ -388,13 +452,101 @@ void FillCombos() {
         SendMessageW(mic, CB_SETITEMDATA, idx, (LPARAM)i);
     }
     if (g_devices.mics.empty()) SendMessageW(mic, CB_ADDSTRING, 0, (LPARAM)L"（未找到麦克风）");
-    SendMessageW(mic, CB_SETCURSEL, 0, 0);
-    // 默认只开"系统声音"：本项目主场景是桌面播放内容；麦克风可随时勾上，两路会混音
-    CheckDlgButton(g_hwnd, IDC_SYS_ENABLE, BST_CHECKED);
-    // 记住老师上次的选择：上次开播就说话 → 默认勾上；上次先静音后开麦 → 默认不勾
-    CheckDlgButton(g_hwnd, IDC_MIC_ENABLE,
-                   (g_cfg.audio.micEnabled && !g_devices.mics.empty()) ? BST_CHECKED : BST_UNCHECKED);
+    if (keepMic >= 0 && keepMic < (int)g_devices.mics.size()) ComboSelectData(IDC_MIC, keepMic);
+    else SendMessageW(mic, CB_SETCURSEL, 0, 0);
+
+    // 这两个是"是否启用"的开关：只在首次枚举时按配置设一次，刷新时不要覆盖用户操作
+    static bool s_firstFill = true;
+    if (s_firstFill) {
+        s_firstFill = false;
+        CheckDlgButton(g_hwnd, IDC_SYS_ENABLE, BST_CHECKED);
+        CheckDlgButton(g_hwnd, IDC_MIC_ENABLE,
+                       (g_cfg.audio.micEnabled && !g_devices.mics.empty()) ? BST_CHECKED : BST_UNCHECKED);
+    }
     EnableWindow(mic, IsDlgButtonChecked(g_hwnd, IDC_MIC_ENABLE) == BST_CHECKED);
+}
+
+// ---- 屏幕识别浮层：选中哪个显示器，就在那块屏上闪一下 ----
+HWND g_overlay = nullptr;
+std::wstring g_overlayText;
+constexpr int IDT_OVERLAY = 3;
+constexpr int IDT_DEVENUM = 4;
+
+LRESULT CALLBACK OverlayProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc{};
+            GetClientRect(h, &rc);
+            HBRUSH b = CreateSolidBrush(RGB(16, 20, 24));
+            FillRect(dc, &rc, b);
+            DeleteObject(b);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            const int H = rc.bottom - rc.top;
+            HFONT big = CreateFontW(-(H / 3), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                    OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                    DEFAULT_PITCH, L"Segoe UI");
+            HFONT smallF = CreateFontW(-(H / 14 > 18 ? H / 14 : 18), 0, 0, 0, FW_NORMAL, FALSE,
+                                       FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS,
+                                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                                       L"Microsoft YaHei UI");
+            RECT rNum = rc;
+            rNum.bottom = rc.top + (rc.bottom - rc.top) * 2 / 3;
+            HFONT old = (HFONT)SelectObject(dc, big);
+            DrawTextW(dc, g_overlayText.c_str(), -1, &rNum, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(dc, smallF);
+            RECT rTip = rc;
+            rTip.top = rNum.bottom;
+            DrawTextW(dc, L"输出到这块屏幕", -1, &rTip, DT_CENTER | DT_TOP | DT_SINGLELINE);
+            SelectObject(dc, old);
+            DeleteObject(big);
+            DeleteObject(smallF);
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        default:
+            break;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void FlashMonitorOverlay(int monIdx) {
+    if (monIdx < 0 || monIdx >= (int)g_devices.monitors.size()) return;
+    const MonitorInfo& m = g_devices.monitors[(size_t)monIdx];
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = OverlayProc;
+        wc.hInstance = (HINSTANCE)::GetModuleHandleW(nullptr);
+        wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"SS_MonitorOverlay";
+        ::RegisterClassExW(&wc);
+        reg = true;
+    }
+    if (g_overlay) {
+        ::DestroyWindow(g_overlay);
+        g_overlay = nullptr;
+    }
+    g_overlayText = std::to_wstring(MonitorNumber((size_t)monIdx));
+    g_overlay = ::CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"SS_MonitorOverlay", L"", WS_POPUP, m.boundsPx.left, m.boundsPx.top, m.Width(), m.Height(),
+        g_hwnd, nullptr, (HINSTANCE)::GetModuleHandleW(nullptr), nullptr);
+    if (!g_overlay) {
+        SS_LOG_WARN("overlay: CreateWindow 失败 err=%lu", ::GetLastError());
+        return;
+    }
+    SS_LOG_INFO("overlay: 在屏幕 %d 上显示浮层 rect=(%ld,%ld,%ld,%ld)", MonitorNumber((size_t)monIdx),
+                (long)m.boundsPx.left, (long)m.boundsPx.top, (long)m.boundsPx.right,
+                (long)m.boundsPx.bottom);
+    ::SetLayeredWindowAttributes(g_overlay, 0, 150, LWA_ALPHA);   // 半透明，仍能看出是哪块屏
+    ::ShowWindow(g_overlay, SW_SHOWNA);
+    ::SetTimer(g_hwnd, IDT_OVERLAY, 1600, nullptr);
 }
 
 void EnumerateAsync(HWND hwnd) {
@@ -643,9 +795,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (d) {
                 g_devices = std::move(*d);
                 delete d;
+                SS_LOG_INFO("devices: 显示器 %zu / 摄像头 %zu / 麦克风 %zu",
+                            g_devices.monitors.size(), g_devices.cameras.size(),
+                            g_devices.mics.size());
+                HWND q = GetDlgItem(hwnd, IDC_QUALITY);
+                const bool firstFill = !q || SendMessageW(q, CB_GETCOUNT, 0, 0) == 0;
                 FillCombos();
-                FillQuality();
-                SetStatus(L"未推流");
+                if (firstFill) FillQuality();   // 热插拔刷新时不要改动用户选的画质档
+                if (!g_running) SetStatus(L"未推流");
             }
             return 0;
         }
@@ -777,10 +934,37 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case WM_DEVICECHANGE: {
+            // 插拔摄像头/麦克风：Windows 会给所有顶层窗口发 DBT_DEVNODES_CHANGED。
+            // 去抖 700ms 再重新枚举——一次插拔会连发好几条。
+            if (wp == 0x0007 /*DBT_DEVNODES_CHANGED*/ && !g_running) {
+                ::SetTimer(hwnd, IDT_DEVENUM, 700, nullptr);
+            }
+            return TRUE;
+        }
+        case WM_TIMER: {
+            if (wp == IDT_DEVENUM) {
+                ::KillTimer(hwnd, IDT_DEVENUM);
+                if (!g_running) EnumerateAsync(hwnd);
+                return 0;
+            }
+            if (wp == IDT_OVERLAY) {
+                ::KillTimer(hwnd, IDT_OVERLAY);
+                if (g_overlay) {
+                    ::DestroyWindow(g_overlay);
+                    g_overlay = nullptr;
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_COMMAND: {
             const int id = LOWORD(wp);
             if (id == IDC_MIC_TOGGLE && HIWORD(wp) == BN_CLICKED) {
                 ToggleMic();
+            } else if (id == IDC_MONITOR && HIWORD(wp) == CBN_SELCHANGE) {
+                // 选中哪块屏，就在那块屏上闪一下编号，避免"显示器 2 到底是哪块"
+                FlashMonitorOverlay(ComboDataSel(IDC_MONITOR));
             } else if (id == IDC_RESOLUTION && HIWORD(wp) == CBN_SELCHANGE) {
                 // 切分辨率时保持"流畅/标准/高清"同一档，只换对应码率
                 HWND q = GetDlgItem(hwnd, IDC_QUALITY);
